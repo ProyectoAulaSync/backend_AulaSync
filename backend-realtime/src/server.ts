@@ -16,7 +16,7 @@ const io = new Server(httpServer, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
 });
 
-type Participant = { uid: string; nombre: string; username: string | null };
+type Participant = { uid: string; nombre: string; username: string | null; device: string | null };
 type AuthUser = Participant & { email: string | null; name: string };
 type RealtimeMessage = {
   id: string;
@@ -33,7 +33,7 @@ type AckPayload = {
   error?: string;
   roomId?: string;
   participants?: Participant[];
-  members?: string[];
+  members?: Participant[];
   id?: string;
   messages?: RealtimeMessage[];
 };
@@ -42,7 +42,7 @@ type Ack = (payload: AckPayload) => void;
 const userBySocket = new Map<string, AuthUser>();
 const socketsByRoom = new Map<string, Map<string, Set<string>>>();
 
-async function verifyToken(token: string): Promise<AuthUser> {
+async function verifyToken(token: string, device: unknown): Promise<AuthUser> {
   const decoded = await auth.verifyIdToken(token);
   const record = await auth.getUser(decoded.uid).catch(() => null);
   const profileSnapshot = await db.collection('users').doc(decoded.uid).get();
@@ -61,6 +61,7 @@ async function verifyToken(token: string): Promise<AuthUser> {
     email: decoded.email ?? null,
     nombre,
     username,
+    device: typeof device === 'string' ? device : null,
     name: nombre,
   };
 }
@@ -139,7 +140,7 @@ function participantsInRoom(roomId: string): Participant[] {
     const socketId = socketIds.values().next().value;
     const user = socketId ? userBySocket.get(socketId) : undefined;
     if (user) {
-      participants.push({ uid: user.uid, nombre: user.nombre, username: user.username });
+      participants.push({ uid: user.uid, nombre: user.nombre, username: user.username, device: user.device });
     }
   }
   return participants;
@@ -184,19 +185,20 @@ async function joinRoom(socket: Socket, input: unknown, ack?: Ack): Promise<void
         uid: user.uid,
         nombre: user.nombre,
         username: user.username,
+        device: user.device,
       });
       socket.to(roomId).emit('user-joined', {
         roomId,
         uid: user.uid,
         name: user.name,
-        members: participants.map((participant) => participant.uid),
+        members: participants,
       });
     }
     ack?.({
       ok: true,
       roomId,
       participants,
-      members: participants.map((participant) => participant.uid),
+      members: participants,
     });
   } catch {
     emitRoomError(socket, 'ROOM_JOIN_FAILED', 'No se pudo ingresar a la sala', roomId, ack);
@@ -224,7 +226,13 @@ async function leaveRoom(socket: Socket, input: unknown, ack?: Ack): Promise<voi
   }
   const wasLastSocket = removeSocketFromRoom(roomId, user.uid, socket.id);
   if (wasLastSocket) {
-    io.to(roomId).emit('room:user-left', { roomId, uid: user.uid, nombre: user.nombre, username: user.username });
+    io.to(roomId).emit('room:user-left', {
+      roomId,
+      uid: user.uid,
+      nombre: user.nombre,
+      username: user.username,
+      device: user.device,
+    });
     io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
   }
   ack?.({ ok: true, roomId });
@@ -340,7 +348,7 @@ io.use(async (socket, next) => {
     return;
   }
   try {
-    socket.data.user = await verifyToken(token);
+    socket.data.user = await verifyToken(token, socket.handshake.auth?.device);
     next();
   } catch {
     next(new Error('Token de Firebase inválido o expirado'));
@@ -451,6 +459,7 @@ io.on('connection', (socket: Socket) => {
           uid: user.uid,
           nombre: user.nombre,
           username: user.username,
+          device: user.device,
         });
         io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
       }

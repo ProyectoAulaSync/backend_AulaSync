@@ -6,12 +6,12 @@ Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads 
 
 | Nombre del evento / dato | Dirección | Datos exactos que envía (payload) | Quién lo recibe |
 |---|---|---|---|
-| `handshake.auth` (no es un evento) | Cliente → Servidor | `{ "token": "<Firebase ID token>", "roomId": "<id opcional para reconectar>" }` | El servidor, durante la autenticación Socket.IO. `token` es obligatorio; `roomId` es opcional. |
+| `handshake.auth` (no es un evento) | Cliente → Servidor | `{ "token": "<Firebase ID token>", "roomId": "<id opcional para reconectar>", "device": "<dispositivo opcional>" }` | El servidor, durante la autenticación Socket.IO. `token` es obligatorio; `roomId` y `device` son opcionales. |
 | `room:join` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor que valida la sala y une este socket. |
-| `room:joined` | Servidor → Cliente | `{ "roomId": "sala-123", "participants": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana" }] }` | Solo el socket que acaba de entrar. Incluye la lista de participantes conectados, incluido el usuario que entra. |
-| `room:user-joined` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null }` | Los demás sockets en esa sala; se emite una sola vez cuando el usuario no tenía otra conexión activa allí. |
+| `room:joined` | Servidor → Cliente | `{ "roomId": "sala-123", "participants": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" }] }` | Solo el socket que acaba de entrar. Incluye la lista de participantes conectados, incluido el usuario que entra. |
+| `room:user-joined` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los demás sockets en esa sala; se emite una sola vez cuando el usuario no tenía otra conexión activa allí. |
 | `room:leave` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor para el socket que solicita salir. |
-| `room:user-left` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null }` | Los sockets que permanecen en la sala, cuando el último socket de ese usuario sale o se desconecta. |
+| `room:user-left` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los sockets que permanecen en la sala, cuando el último socket de ese usuario sale o se desconecta. |
 | `chat:send` | Cliente → Servidor | `{ "roomId": "sala-123", "texto": "Hola" }` | El servidor, que comprueba la pertenencia a sala y persiste el mensaje. El texto se recorta; no puede quedar vacío. |
 | `chat:message` | Servidor → Cliente | `{ "id": "firestore-message-id", "roomId": "sala-123", "autorId": "uid-1", "autorNombre": "Ana Pérez", "texto": "Hola", "createdAt": "2026-11-25T15:00:00.000Z" }` | Todos los sockets conectados a esa sala, incluido el emisor; nunca se emite a otra sala. |
 | `room:delete` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor, que verifica que el UID autenticado sea exactamente el `anfitriónId`. |
@@ -20,7 +20,7 @@ Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads 
 | `room:error` | Servidor → Cliente | `{ "code": "ROOM_NOT_FOUND", "message": "Sala no encontrada", "roomId": "sala-123" }` | Solo el socket que solicitó la operación fallida. `roomId` se omite si no se pudo determinar. |
 | `chat:error` | Servidor → Cliente | `{ "code": "EMPTY_MESSAGE", "message": "El mensaje no puede estar vacío", "roomId": "sala-123" }` | Solo el socket que intentó enviar el mensaje. |
 | `join-room` (alias heredado de `room:join`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:join`. |
-| `user-joined` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto", "members": ["uid-1", "uid-2"] }` | Los demás sockets en la sala cuando entra un usuario nuevo. |
+| `user-joined` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto", "members": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" }] }` | Los demás sockets en la sala cuando entra un usuario nuevo. `members` contiene objetos de participante, no UIDs planos. |
 | `leave-room` (alias heredado de `room:leave`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:leave`. |
 | `user-left` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto" }` | Los sockets restantes cuando se retira la última conexión del usuario. |
 | `chat-message` (alias heredado, entrada) | Cliente → Servidor | `{ "roomId": "sala-123", "texto": "Hola" }` | El servidor; tiene el mismo comportamiento que `chat:send`. |
@@ -44,7 +44,8 @@ Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads 
 {
   "auth": {
     "token": "<Firebase ID token>",
-    "roomId": "sala-123"
+    "roomId": "sala-123",
+    "device": "web"
   }
 }
 ```
@@ -63,8 +64,8 @@ Confirmación privada al socket que se unió:
 {
   "roomId": "sala-123",
   "participants": [
-    { "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana" },
-    { "uid": "uid-2", "nombre": "Luis Soto", "username": null }
+    { "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" },
+    { "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }
   ]
 }
 ```
@@ -76,7 +77,8 @@ Aviso al resto de participantes:
   "roomId": "sala-123",
   "uid": "uid-2",
   "nombre": "Luis Soto",
-  "username": null
+  "username": null,
+  "device": null
 }
 ```
 
@@ -87,7 +89,8 @@ Aviso al resto de participantes:
   "roomId": "sala-123",
   "uid": "uid-2",
   "nombre": "Luis Soto",
-  "username": null
+  "username": null,
+  "device": null
 }
 ```
 
@@ -140,7 +143,7 @@ La señalización WebRTC (`webrtc-offer`, `webrtc-answer`, `webrtc-ice-candidate
 
 Los manejadores aceptan un callback Socket.IO opcional. Sus respuestas no son eventos adicionales:
 
-- Operación exitosa: `{ "ok": true, "roomId": "...", ... }`; `room:join` incluye `participants` y `members`, `chat:send` incluye `id`.
+- Operación exitosa: `{ "ok": true, "roomId": "...", ... }`; `room:join` incluye `participants` y `members` como arreglos de objetos `{ "uid", "nombre", "username", "device" }`, `chat:send` incluye `id`.
 - Error de sala: `{ "ok": false, "code": "...", "message": "...", "roomId": "..." }`.
 - Error de chat: `{ "ok": false, "code": "...", "message": "...", "roomId": "...", "error": "..." }`.
 - `chat-history` exitosa: `{ "ok": true, "messages": [...] }`. Si falla, devuelve `{ "ok": false, "code": "...", "error": "..." }`.

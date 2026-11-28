@@ -256,9 +256,21 @@ paths:
       parameters:
         - { in: path, name: roomId, required: true, schema: { type: string } }
       responses:
-        '200': { description: Miembros de la sala, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RoomMember' } } } } }
+        '200':
+          description: Miembros de la sala con sus perfiles y el indicador del anfitrión
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RoomMember' }
+              example:
+                - uid: uid-1
+                  nombre: Ana Pérez
+                  username: ana
+                  esAnfitrion: true
         '401': { description: No autorizado }
         '403': { description: Perfil incompleto }
+        '404': { description: Sala no encontrada }
         '503': { description: Error de base de datos }
   /api/rooms/{roomId}/messages:
     post:
@@ -290,7 +302,20 @@ paths:
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
         - { in: query, name: before, description: ID de mensaje o fecha ISO 8601 para obtener mensajes anteriores, schema: { type: string } }
       responses:
-        '200': { description: Historial de mensajes, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Message' } } } } }
+        '200':
+          description: Historial de mensajes; cada mensaje incluye el nombre visible de su autor
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Message' }
+              example:
+                - id: mensaje-123
+                  roomId: sala-123
+                  autorId: uid-1
+                  autorNombre: Ana Pérez
+                  texto: Hola
+                  createdAt: '2026-11-25T15:00:00.000Z'
         '401': { description: No autorizado }
         '404': { description: Sala no encontrada }
         '400': { description: Cursor de paginación inválido }
@@ -330,15 +355,12 @@ components:
             _nanoseconds: { type: integer }
     RoomMember:
       type: object
+      required: [uid, nombre, username, esAnfitrion]
       properties:
-        roomId: { type: string }
         uid: { type: string }
-        joinedAt:
-          type: object
-          nullable: true
-          properties:
-            _seconds: { type: integer, format: int64 }
-            _nanoseconds: { type: integer }
+        nombre: { type: string }
+        username: { type: string }
+        esAnfitrion: { type: boolean }
     Message:
       type: object
       properties:

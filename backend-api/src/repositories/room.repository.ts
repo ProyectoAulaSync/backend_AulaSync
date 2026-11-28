@@ -9,7 +9,7 @@ import {
 import { db } from '../config/firebase';
 import { AppError } from '../errors/AppError';
 import { profileNotFound } from '../errors/userErrors';
-import type { Room, RoomMember, Message } from '../types/room';
+import type { Room, RoomMember, RoomMemberProfile, Message } from '../types/room';
 
 const ROOMS = 'rooms';
 
@@ -170,10 +170,38 @@ export async function addMember(roomId: string, uid: string): Promise<RoomMember
   });
 }
 
-export async function listMembers(roomId: string): Promise<RoomMember[]> {
+export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> {
   return guard(async () => {
-    const snap = await db.collection(ROOMS).doc(roomId).collection('members').get();
-    return snap.docs.map(toMember);
+    const roomSnapshot = await db.collection(ROOMS).doc(roomId).get();
+    if (!roomSnapshot.exists) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
+
+    const memberSnapshot = await db.collection(ROOMS).doc(roomId).collection('members').get();
+    const members = memberSnapshot.docs.map(toMember);
+    const userSnapshots = members.length
+      ? await db.getAll(...members.map(({ uid }) => db.collection('users').doc(uid)))
+      : [];
+    const anfitrionId = roomSnapshot.get('anfitriónId');
+
+    return members.map((member, index) => {
+      const profile = userSnapshots[index]?.data();
+      const username = typeof profile?.username === 'string' ? profile.username : '';
+      const nombreCompleto = [profile?.nombres, profile?.apellidos]
+        .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+        .join(' ');
+      const nombre =
+        (typeof profile?.nombre === 'string' && profile.nombre.trim()) ||
+        nombreCompleto ||
+        username ||
+        (typeof profile?.displayName === 'string' && profile.displayName.trim()) ||
+        'Usuario';
+
+      return {
+        uid: member.uid,
+        nombre,
+        username,
+        esAnfitrion: member.uid === anfitrionId,
+      };
+    });
   });
 }
 
