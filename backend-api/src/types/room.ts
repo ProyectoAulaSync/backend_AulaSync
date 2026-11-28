@@ -13,6 +13,13 @@ export interface RoomMember {
   silenciado?: boolean;
 }
 
+export interface RoomMemberProfile {
+  uid: string;
+  nombre: string;
+  username: string;
+  esAnfitrion: boolean;
+}
+
 export interface Message {
   id: string;
   roomId: string;
