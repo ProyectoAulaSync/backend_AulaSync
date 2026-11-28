@@ -176,13 +176,17 @@ export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> 
     if (!roomSnapshot.exists) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
 
     const memberSnapshot = await db.collection(ROOMS).doc(roomId).collection('members').get();
-    const members = memberSnapshot.docs.map(toMember);
-    const userSnapshots = members.length
-      ? await db.getAll(...members.map(({ uid }) => db.collection('users').doc(uid)))
-      : [];
-    const anfitrionId = roomSnapshot.get('anfitriónId');
+    const hostId = roomSnapshot.get('anfitriónId') ?? roomSnapshot.get('anfitrionId');
+    const memberUids = new Set<string>();
+    if (typeof hostId === 'string') memberUids.add(hostId);
+    memberSnapshot.docs.map(toMember).forEach(({ uid }) => memberUids.add(uid));
 
-    return members.map((member, index) => {
+    const uids = [...memberUids];
+    const userSnapshots = uids.length
+      ? await db.getAll(...uids.map((uid) => db.collection('users').doc(uid)))
+      : [];
+
+    return uids.map((uid, index) => {
       const profile = userSnapshots[index]?.data();
       const username = typeof profile?.username === 'string' ? profile.username : '';
       const nombreCompleto = [profile?.nombres, profile?.apellidos]
@@ -196,10 +200,10 @@ export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> 
         'Usuario';
 
       return {
-        uid: member.uid,
+        uid,
         nombre,
         username,
-        esAnfitrion: member.uid === anfitrionId,
+        esAnfitrion: uid === hostId,
       };
     });
   });
