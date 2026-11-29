@@ -1,5 +1,5 @@
 import type { RoomCreateInput, RoomUpdateInput } from '../schemas/room.schema';
-import type { Room, RoomMember } from '../types/room';
+import type { Room } from '../types/room';
 import * as roomRepo from '../repositories/room.repository';
 import { profileNotFound } from '../errors/userErrors';
 import { AppError } from '../errors/AppError';
@@ -26,6 +26,10 @@ export async function assertRoomHostService(roomId: string, uid: string): Promis
   }
 }
 
+export async function assertRoomAccessService(roomId: string, uid: string): Promise<Room> {
+  return roomRepo.assertRoomMemberOrHost(roomId, uid);
+}
+
 export async function deleteRoomService(roomId: string, uid: string) {
   return roomRepo.deleteRoom(roomId, uid);
 }
@@ -42,11 +46,16 @@ export async function findRoomById(roomId: string): Promise<Room | null> {
   return roomRepo.findRoomById(roomId);
 }
 
-export async function removeMemberService(roomId: string, uid: string): Promise<void> {
-  return roomRepo.removeMember(roomId, uid);
+export async function removeMemberService(roomId: string, memberUid: string, requesterUid: string): Promise<void> {
+  return roomRepo.removeMember(roomId, memberUid, requesterUid);
 }
 
-export async function toggleSilenciarService(roomId: string, uid: string, silenciado: boolean): Promise<RoomMember> {
-  return roomRepo.toggleSilenciar(roomId, uid, silenciado);
+export async function toggleMuteService(
+  roomId: string,
+  targetUid: string,
+  muted: boolean,
+  requesterUid: string,
+) {
+  return roomRepo.setMemberMuted(roomId, targetUid, muted, requesterUid);
 }
 
