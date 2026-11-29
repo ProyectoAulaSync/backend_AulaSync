@@ -14,6 +14,10 @@ export const roomUpdateSchema = z.object({
   nombre: roomNameSchema,
 });
 
+export const roomMuteSchema = z.object({
+  muted: z.boolean(),
+});
+
 export const roomIdParamSchema = z.object({
   roomId: z.string().trim().min(1, 'El ID de la sala es obligatorio'),
 });

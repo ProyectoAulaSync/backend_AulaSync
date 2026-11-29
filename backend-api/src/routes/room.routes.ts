@@ -7,7 +7,7 @@ import {
   joinRoom,
   listMembers,
   removeMember,
-  toggleSilenciar,
+  toggleMute,
   getRoomById,
 } from '../controllers/room.controller';
 import { authenticate, requireCompleteProfile } from '../middlewares/authenticate';
@@ -25,6 +25,7 @@ router.delete('/:roomId', deleteRoom);
 router.post('/:roomId/join', joinRoom);
 router.get('/:roomId/members', listMembers);
 router.delete('/:roomId/members/:uid', removeMember);
-router.patch('/:roomId/members/:uid/silenciar', toggleSilenciar);
+router.patch('/:roomId/members/:uid/mute', toggleMute);
+router.patch('/:roomId/members/:uid/silenciar', toggleMute);
 
 export default router;

@@ -14,7 +14,8 @@ export const sendMessage = async (req: Request, res: Response): Promise<void> =>
 
 export const getHistory = async (req: Request, res: Response): Promise<void> => {
   const roomId = String(req.params.roomId);
+  const uid = getAuthContext(res).uid;
   const { limit, before } = messageHistoryQuerySchema.parse(req.query);
-  const historial = await messageService.getHistoryService(roomId, limit, before);
+  const historial = await messageService.getHistoryService(roomId, uid, limit, before);
   res.json(historial);
 };

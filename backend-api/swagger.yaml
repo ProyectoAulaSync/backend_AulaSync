@@ -196,7 +196,7 @@ paths:
       responses:
         '200': { description: Sala encontrada, content: { application/json: { schema: { $ref: '#/components/schemas/Room' } } } }
         '401': { description: No autorizado }
-        '403': { description: Perfil incompleto }
+        '403': { description: Perfil incompleto o no pertenece a esta sala (NOT_ROOM_MEMBER) }
         '404': { description: Sala no encontrada }
         '503': { description: Error de base de datos }
     patch:
@@ -268,13 +268,67 @@ paths:
                   nombre: Ana Pérez
                   username: ana
                   esAnfitrion: true
+                  esSilenciado: false
                 - uid: uid-2
                   nombre: Luis Soto
                   username: luis
                   esAnfitrion: false
+                  esSilenciado: true
         '401': { description: No autorizado }
         '403': { description: Perfil incompleto }
         '404': { description: Sala no encontrada }
+        '503': { description: Error de base de datos }
+  /api/rooms/{roomId}/members/{uid}:
+    delete:
+      tags: [Salas]
+      summary: Expulsar un miembro de la sala (solo anfitrión)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { in: path, name: roomId, required: true, schema: { type: string } }
+        - { in: path, name: uid, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Miembro expulsado y eliminado de la lista de silenciados }
+        '400': { description: No se puede expulsar al anfitrión (CANNOT_KICK_HOST) }
+        '401': { description: No autorizado }
+        '403': { description: Solo el anfitrión puede expulsar miembros (FORBIDDEN) }
+        '404': { description: Sala no encontrada }
+        '503': { description: Error de base de datos }
+  /api/rooms/{roomId}/members/{uid}/mute:
+    patch:
+      tags: [Salas]
+      summary: Silenciar o habilitar escritura de un miembro (solo anfitrión)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { in: path, name: roomId, required: true, schema: { type: string } }
+        - { in: path, name: uid, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+      responses:
+        '200':
+          description: Estado de silencio actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roomId, targetUid, muted, silenciados]
+                properties:
+                  roomId: { type: string }
+                  targetUid: { type: string }
+                  muted: { type: boolean }
+                  silenciados:
+                    type: array
+                    items: { type: string }
+        '400': { description: Cuerpo inválido o el anfitrión no puede silenciarse (CANNOT_MUTE_HOST) }
+        '401': { description: No autorizado }
+        '403': { description: Solo el anfitrión puede silenciar miembros (FORBIDDEN) }
+        '404': { description: Sala o miembro no encontrado }
         '503': { description: Error de base de datos }
   /api/rooms/{roomId}/messages:
     post:
@@ -296,6 +350,7 @@ paths:
         '201': { description: Mensaje enviado, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
         '400': { description: Datos inválidos }
         '401': { description: No autorizado }
+        '403': { description: Usuario expulsado o silenciado (NOT_ROOM_MEMBER / USER_MUTED) }
         '404': { description: Sala no encontrada }
     get:
       tags: [Mensajes]
@@ -321,6 +376,7 @@ paths:
                   texto: Hola
                   createdAt: '2026-11-25T15:00:00.000Z'
         '401': { description: No autorizado }
+        '403': { description: No pertenece a la sala (NOT_ROOM_MEMBER) }
         '404': { description: Sala no encontrada }
         '400': { description: Cursor de paginación inválido }
 components:
@@ -347,6 +403,9 @@ components:
         id: { type: string }
         nombre: { type: string }
         anfitriónId: { type: string }
+        silenciados:
+          type: array
+          items: { type: string }
         createdAt:
           type: object
           properties:
@@ -359,12 +418,13 @@ components:
             _nanoseconds: { type: integer }
     RoomMember:
       type: object
-      required: [uid, nombre, username, esAnfitrion]
+      required: [uid, nombre, username, esAnfitrion, esSilenciado]
       properties:
         uid: { type: string }
         nombre: { type: string }
         username: { type: string }
         esAnfitrion: { type: boolean }
+        esSilenciado: { type: boolean }
     Message:
       type: object
       properties:

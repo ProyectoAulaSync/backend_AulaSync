@@ -1,8 +1,7 @@
 import type { Request, Response } from 'express';
 import { getAuthContext } from '../middlewares/authenticate';
 import * as roomService from '../services/room.service';
-import { AppError } from '../errors/AppError';
-import { roomCreateSchema, roomUpdateSchema } from '../schemas/room.schema';
+import { roomCreateSchema, roomMuteSchema, roomUpdateSchema } from '../schemas/room.schema';
 
 export const createRoom = async (req: Request, res: Response): Promise<void> => {
   const { nombre } = roomCreateSchema.parse(req.body);
@@ -19,8 +18,8 @@ export const listMyRooms = async (_req: Request, res: Response): Promise<void> =
 
 export const getRoomById = async (req: Request, res: Response): Promise<void> => {
   const roomId = String(req.params.roomId);
-  const room = await roomService.findRoomById(roomId);
-  if (!room) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
+  const uid = getAuthContext(res).uid;
+  const room = await roomService.assertRoomAccessService(roomId, uid);
   res.json(room);
 };
 
@@ -55,15 +54,17 @@ export const listMembers = async (req: Request, res: Response): Promise<void> =>
 
 export const removeMember = async (req: Request, res: Response): Promise<void> => {
   const roomId = String(req.params.roomId);
-  const uid = String(req.params.uid);
-  await roomService.removeMemberService(roomId, uid);
+  const requesterUid = getAuthContext(res).uid;
+  const memberUid = String(req.params.uid);
+  await roomService.removeMemberService(roomId, memberUid, requesterUid);
   res.status(204).send();
 };
 
-export const toggleSilenciar = async (req: Request, res: Response): Promise<void> => {
+export const toggleMute = async (req: Request, res: Response): Promise<void> => {
   const roomId = String(req.params.roomId);
+  const requesterUid = getAuthContext(res).uid;
   const uid = String(req.params.uid);
-  const { silenciado } = req.body as { silenciado: boolean };
-  const miembro = await roomService.toggleSilenciarService(roomId, uid, silenciado);
-  res.json(miembro);
+  const { muted } = roomMuteSchema.parse({ muted: req.body?.muted ?? req.body?.silenciado });
+  const resultado = await roomService.toggleMuteService(roomId, uid, muted, requesterUid);
+  res.status(200).json(resultado);
 };

@@ -19,6 +19,7 @@ function toRoom(doc: DocumentSnapshot<DocumentData>): Room {
     id: doc.id,
     nombre: data.nombre,
     anfitriónId: data.anfitriónId,
+    silenciados: Array.isArray(data.silenciados) ? data.silenciados : [],
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
@@ -94,6 +95,23 @@ export async function findRoomById(roomId: string): Promise<Room | null> {
   });
 }
 
+export async function assertRoomMemberOrHost(roomId: string, uid: string): Promise<Room> {
+  return guard(async () => {
+    const roomRef = db.collection(ROOMS).doc(roomId);
+    const roomSnapshot = await roomRef.get();
+    if (!roomSnapshot.exists) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
+
+    const room = toRoom(roomSnapshot);
+    if (room.anfitriónId === uid) return room;
+
+    const memberSnapshot = await roomRef.collection('members').doc(uid).get();
+    if (!memberSnapshot.exists) {
+      throw new AppError('No perteneces a esta sala', 403, { code: 'NOT_ROOM_MEMBER' });
+    }
+    return room;
+  });
+}
+
 export async function createRoom(nombre: string, anfitriónId: string): Promise<Room> {
   return guard(async () => {
     const ref = db.collection(ROOMS).doc();
@@ -102,6 +120,7 @@ export async function createRoom(nombre: string, anfitriónId: string): Promise<
       id: ref.id,
       nombre,
       anfitriónId,
+      silenciados: [],
       createdAt: now,
       updatedAt: now,
     });
@@ -177,6 +196,9 @@ export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> 
 
     const memberSnapshot = await db.collection(ROOMS).doc(roomId).collection('members').get();
     const hostId = roomSnapshot.get('anfitriónId') ?? roomSnapshot.get('anfitrionId');
+    const silenciados = new Set<string>(
+      Array.isArray(roomSnapshot.get('silenciados')) ? roomSnapshot.get('silenciados') : [],
+    );
     const memberUids = new Set<string>();
     if (typeof hostId === 'string') memberUids.add(hostId);
     memberSnapshot.docs.map(toMember).forEach(({ uid }) => memberUids.add(uid));
@@ -204,6 +226,7 @@ export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> 
         nombre,
         username,
         esAnfitrion: uid === hostId,
+        esSilenciado: uid !== hostId && silenciados.has(uid),
       };
     });
   });
@@ -253,20 +276,65 @@ export async function listMessages(roomId: string, limit = 50, before?: string):
   });
 }
 
-export async function removeMember(roomId: string, uid: string): Promise<void> {
+export async function removeMember(roomId: string, memberUid: string, requesterUid: string): Promise<void> {
   return guard(async () => {
-    await db.collection(ROOMS).doc(roomId).collection('members').doc(uid).delete();
+    const roomRef = db.collection(ROOMS).doc(roomId);
+    const roomSnapshot = await roomRef.get();
+    if (!roomSnapshot.exists) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
+
+    const room = toRoom(roomSnapshot);
+    if (room.anfitriónId !== requesterUid) {
+      throw new AppError('Solo el anfitrión puede sacar participantes', 403, { code: 'FORBIDDEN' });
+    }
+    if (memberUid === requesterUid) {
+      throw new AppError('No puedes sacar al anfitrión de la sala', 400, { code: 'CANNOT_KICK_HOST' });
+    }
+
+    const batch = db.batch();
+    batch.delete(roomRef.collection('members').doc(memberUid));
+    batch.update(roomRef, { silenciados: FieldValue.arrayRemove(memberUid) });
+    await batch.commit();
   });
 }
 
-export async function toggleSilenciar(roomId: string, uid: string, silenciado: boolean): Promise<RoomMember> {
+export async function setMemberMuted(
+  roomId: string,
+  targetUid: string,
+  muted: boolean,
+  requesterUid: string,
+): Promise<{ roomId: string; targetUid: string; muted: boolean; silenciados: string[] }> {
   return guard(async () => {
-    const ref = db.collection(ROOMS).doc(roomId).collection('members').doc(uid);
-    const snap = await ref.get();
-    if (!snap.exists) throw new AppError('Miembro no encontrado', 404, { code: 'MEMBER_NOT_FOUND' });
-    await ref.update({ silenciado });
-    const actualizado = await ref.get();
-    return toMember(actualizado);
+    const roomRef = db.collection(ROOMS).doc(roomId);
+    const roomSnapshot = await roomRef.get();
+    if (!roomSnapshot.exists) throw new AppError('Sala no encontrada', 404, { code: 'ROOM_NOT_FOUND' });
+
+    const room = toRoom(roomSnapshot);
+    if (room.anfitriónId !== requesterUid) {
+      throw new AppError('Solo el anfitrión puede silenciar participantes', 403, { code: 'FORBIDDEN' });
+    }
+    if (targetUid === requesterUid) {
+      throw new AppError('No puedes silenciar al anfitrión de la sala', 400, { code: 'CANNOT_MUTE_HOST' });
+    }
+
+    const memberRef = roomRef.collection('members').doc(targetUid);
+    const memberSnapshot = await memberRef.get();
+    if (!memberSnapshot.exists) throw new AppError('Miembro no encontrado', 404, { code: 'MEMBER_NOT_FOUND' });
+
+    const batch = db.batch();
+    batch.update(roomRef, {
+      silenciados: muted ? FieldValue.arrayUnion(targetUid) : FieldValue.arrayRemove(targetUid),
+    });
+    batch.update(memberRef, { silenciado: muted });
+    await batch.commit();
+
+    const updatedRoom = await roomRef.get();
+    const silenciados = updatedRoom.get('silenciados');
+    return {
+      roomId,
+      targetUid,
+      muted,
+      silenciados: Array.isArray(silenciados) ? silenciados.filter((uid): uid is string => typeof uid === 'string') : [],
+    };
   });
 }
 
