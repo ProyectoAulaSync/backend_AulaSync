@@ -8,7 +8,7 @@ Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads 
 |---|---|---|---|
 | `handshake.auth` (no es un evento) | Cliente → Servidor | `{ "token": "<Firebase ID token>", "roomId": "<id opcional para reconectar>", "device": "<dispositivo opcional>" }` | El servidor, durante la autenticación Socket.IO. `token` es obligatorio; `roomId` y `device` son opcionales. |
 | `room:join` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor verifica que el usuario sea anfitrión o miembro activo antes de unir este socket. |
-| `room:joined` | Servidor → Cliente | `{ "roomId": "sala-123", "participants": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" }], "silenciados": ["uid-2"] }` | Solo el socket que acaba de entrar. Incluye participantes conectados y UIDs silenciados. |
+| `room:joined` | Servidor → Cliente | `{ "roomId": "sala-123", "participants": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" }], "silenciados": ["uid-2"] }` | Solo el socket que acaba de entrar. Incluye participantes conectados y UIDs silenciados. |
 | `room:user-joined` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los demás sockets en esa sala; se emite una sola vez cuando el usuario no tenía otra conexión activa allí. |
 | `room:leave` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor para el socket que solicita salir. |
 | `room:user-left` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los sockets que permanecen en la sala, cuando el último socket de ese usuario sale o se desconecta. |
@@ -24,15 +24,12 @@ Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads 
 | `room:error` | Servidor → Cliente | `{ "code": "ROOM_NOT_FOUND", "message": "Sala no encontrada", "roomId": "sala-123" }` | Solo el socket que solicitó la operación fallida. Incluye `FORBIDDEN`, `CANNOT_KICK_HOST`, `CANNOT_MUTE_HOST`, `TARGET_UID_REQUIRED`, `INVALID_MUTED_VALUE`, `MEMBER_NOT_FOUND`, `KICK_FAILED` y `MUTE_FAILED`. `roomId` se omite si no se pudo determinar. |
 | `chat:error` | Servidor → Cliente | `{ "code": "EMPTY_MESSAGE", "message": "El mensaje no puede estar vacío", "roomId": "sala-123" }` | Solo el socket que intentó enviar el mensaje. Incluye `NOT_IN_ROOM` y `USER_MUTED` para usuarios expulsados o silenciados. |
 | `join-room` (alias heredado de `room:join`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:join`. |
-| `user-joined` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto", "members": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" }] }` | Los demás sockets en la sala cuando entra un usuario nuevo. `members` contiene objetos de participante, no UIDs planos. |
+| `user-joined` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto", "members": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" }] }` | Los demás sockets en la sala cuando entra un usuario nuevo. `members` contiene objetos de participante, no UIDs planos. |
 | `leave-room` (alias heredado de `room:leave`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:leave`. |
 | `user-left` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto" }` | Los sockets restantes cuando se retira la última conexión del usuario. |
 | `chat-message` (alias heredado, entrada) | Cliente → Servidor | `{ "roomId": "sala-123", "texto": "Hola" }` | El servidor; tiene el mismo comportamiento que `chat:send`. |
 | `chat-message` (alias heredado, salida) | Servidor → Cliente | El mismo payload que `chat:message`. | Todos los sockets conectados a esa sala. |
 | `chat-history` | Cliente → Servidor | `{ "roomId": "sala-123", "limit": 50 }` (`limit` es opcional) | El servidor, solo si el socket ya pertenece a esa sala. Devuelve el resultado mediante callback Socket.IO, no mediante otro evento. |
-| `webrtc-offer` | Cliente → Servidor → Cliente | Entrada: `{ "roomId": "sala-123", "targetUid": "uid-2", "offer": {} }`. Reenvío: `{ "fromUid": "uid-1", "fromName": "Ana Pérez", "offer": {} }`. | El servidor reenvía solo al socket conectado del `targetUid`. |
-| `webrtc-answer` | Cliente → Servidor → Cliente | Entrada: `{ "roomId": "sala-123", "targetUid": "uid-1", "answer": {} }`. Reenvío: `{ "fromUid": "uid-2", "answer": {} }`. | El servidor reenvía solo al socket conectado del `targetUid`. |
-| `webrtc-ice-candidate` | Cliente → Servidor → Cliente | Entrada: `{ "roomId": "sala-123", "targetUid": "uid-2", "candidate": {} }`. Reenvío: `{ "fromUid": "uid-1", "candidate": {} }`. | El servidor reenvía solo al socket conectado del `targetUid`. |
 
 > **Errores:** no se emite un evento de aplicación llamado literalmente `error`. Para cumplir el flujo de error de Socket.IO, escucha `connect_error` durante el handshake y `room:error` / `chat:error` para errores de operaciones ya conectadas.
 >
@@ -68,7 +65,7 @@ Confirmación privada al socket que se unió:
 {
   "roomId": "sala-123",
   "participants": [
-    { "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "device": "web" },
+    { "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" },
     { "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }
   ]
 }
@@ -145,11 +142,40 @@ El historial en tiempo real es una solicitud con callback Socket.IO:
 
 Respuesta exitosa del callback: `{ "ok": true, "messages": [{ "id": "...", "roomId": "sala-123", "autorId": "uid-1", "autorNombre": "Ana Pérez", "texto": "Hola", "createdAt": "2026-11-25T15:00:00.000Z" }] }`. El servidor limita el tamaño a 100 y solo permite consultar al socket que pertenece a la sala.
 
-La señalización WebRTC (`webrtc-offer`, `webrtc-answer`, `webrtc-ice-candidate`) se direcciona al socket conectado del `targetUid`; el servidor agrega `fromUid` (y `fromName` para `webrtc-offer`) al payload reenviado. Ejemplo de oferta entrante:
+## Videollamada (WebRTC en malla)
 
-```json
-{ "roomId": "sala-123", "targetUid": "uid-2", "offer": {} }
-```
+El video y el audio viajan directamente entre navegadores; el servidor solo intercambia la señalización. Los servidores STUN/TURN se piden a la API: `GET /api/webrtc/ice-servers`.
+
+### Eventos
+
+| Evento | Dirección | Payload | Quién lo recibe / respuesta |
+|---|---|---|---|
+| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | Callback: `{ "ok": true, "roomId", "peers": [Peer] }` |
+| `call:peer-joined` | Servidor → Cliente | `{ "roomId", ...Peer }` | Los demás sockets de la sala |
+| `call:leave` | Cliente → Servidor | `{ "roomId" }` | Callback: `{ "ok": true, "roomId" }` |
+| `call:peer-left` | Servidor → Cliente | `{ "roomId", "uid" }` | Los sockets restantes de la sala |
+| `call:replaced` | Servidor → Cliente | `{ "roomId" }` | La conexión anterior cuando el mismo usuario entra a la llamada desde otra |
+| `media:state` | Cliente → Servidor | `{ "roomId", "audio"?: boolean, "video"?: boolean }` | Callback con el estado resultante |
+| `media:state-changed` | Servidor → Cliente | `{ "roomId", "uid", "audio", "video" }` | Los demás sockets de la sala |
+| `webrtc-offer` | Cliente → Servidor → Cliente | Envía `{ "roomId", "targetUid", "offer" }`; llega `{ "roomId", "fromUid", "fromName", "offer" }` | Solo la conexión del destino que está en la llamada |
+| `webrtc-answer` | Igual | Igual, con `answer` | Igual |
+| `webrtc-ice-candidate` | Igual | Igual, con `candidate` | Igual |
+| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE` |
+
+`Peer` = `{ "uid", "nombre", "username", "avatar", "audio", "video" }`.
+
+### Flujo que debe seguir el cliente
+
+1. Pedir cámara y micrófono. Si se niegan o no existen, continuar con `audio: false, video: false`; el chat sigue funcionando y aún se puede recibir a los demás (añadir transceptores `recvonly` a la oferta).
+2. Emitir `room:join` y, a continuación, `call:join`.
+3. **Quien entra** crea una `RTCPeerConnection` y envía `webrtc-offer` a cada elemento de `peers`. Los que ya estaban no ofertan: esperan la oferta y responden con `webrtc-answer`.
+4. Ambos lados envían sus candidatos con `webrtc-ice-candidate`. Los que lleguen antes de `setRemoteDescription` deben guardarse y aplicarse después.
+5. Al activar o apagar cámara o micrófono, emitir `media:state`.
+6. Al recibir `call:peer-left`, cerrar la conexión de ese `uid` y quitar su recuadro. Al recibir `call:replaced`, `room:kicked` o `room:deleted`, cerrar todas las conexiones y detener las pistas locales.
+7. Al salir: emitir `call:leave` y `room:leave`, cerrar las conexiones y ejecutar `track.stop()` en cada pista local. El servidor no puede apagar la cámara del navegador.
+8. Tras una reconexión del socket: cerrar las conexiones anteriores y repetir `room:join` y `call:join`.
+
+Cerrar la pestaña o perder la conexión retira al usuario de la llamada automáticamente (si la red cae sin aviso, puede tardar hasta que venza el ping de Socket.IO). Para expulsar a alguien durante una llamada hay que usar `room:kick`: el `DELETE` REST de miembros no notifica al servidor de tiempo real.
 
 ## Callback de confirmación opcional
 
