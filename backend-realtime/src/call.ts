@@ -1,4 +1,6 @@
 import type { Server, Socket } from 'socket.io';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { db } from './config/firebase';
 
 /** Llamada WebRTC (malla): quién está transmitiendo en cada sala y relevo de señalización. */
 
@@ -9,6 +11,8 @@ type CallAck = (payload: Record<string, unknown>) => void;
 
 /** roomId -> uid -> conexión activa en la llamada (una sola por usuario y sala). */
 const calls = new Map<string, Map<string, CallEntry>>();
+/** roomId -> timestamp (ms) de inicio de la videollamada activa. */
+const callStartedAt = new Map<string, number>();
 
 const SIGNALS = {
   'webrtc-offer': 'offer',
@@ -38,13 +42,70 @@ function succeed(ack: unknown, payload: Record<string, unknown>): void {
   if (typeof ack === 'function') (ack as CallAck)({ ok: true, ...payload });
 }
 
+function formatCallDuration(elapsedMsInput: number): string {
+  const elapsedMs = Math.max(0, elapsedMsInput);
+  const totalMinutes = Math.round(elapsedMs / 60000);
+  if (totalMinutes < 1) return 'menos de 1 minuto';
+  if (totalMinutes === 1) return '1 minuto';
+  if (totalMinutes < 60) return `${totalMinutes} minutos`;
+  const hours = Math.floor(totalMinutes / 60);
+  const rem = totalMinutes % 60;
+  return rem === 0 ? `${hours} h` : `${hours} h ${rem} min`;
+}
+
+async function persistAndEmitSystemMessage(io: Server, roomId: string, texto: string): Promise<void> {
+  try {
+    const roomRef = db.collection('rooms').doc(roomId);
+    const messageRef = roomRef.collection('messages').doc();
+    const createdAt = FieldValue.serverTimestamp();
+    const batch = db.batch();
+    batch.set(messageRef, {
+      id: messageRef.id,
+      roomId,
+      autorId: 'system',
+      autorNombre: 'Sistema',
+      texto,
+      tipo: 'system',
+      createdAt,
+    });
+    batch.update(roomRef, { updatedAt: createdAt });
+    await batch.commit();
+
+    const messageSnapshot = await messageRef.get();
+    const timestamp = messageSnapshot.get('createdAt');
+    const createdAtIso = timestamp instanceof Timestamp ? timestamp.toDate().toISOString() : new Date().toISOString();
+
+    const message = {
+      id: messageRef.id,
+      roomId,
+      autorId: 'system',
+      autorNombre: 'Sistema',
+      texto,
+      tipo: 'system' as const,
+      createdAt: createdAtIso,
+    };
+    io.to(roomId).emit('chat:message', message);
+    io.to(roomId).emit('chat-message', message);
+  } catch (error) {
+    console.error('Error al emitir mensaje de sistema en la llamada:', error);
+  }
+}
+
 /** Saca de la llamada a la conexión indicada y avisa al resto. No hace nada si no estaba. */
 export function removeFromCall(io: Server, roomId: string, uid: string, socketId: string): void {
   const call = calls.get(roomId);
   if (call?.get(uid)?.socketId !== socketId) return;
 
   call.delete(uid);
-  if (call.size === 0) calls.delete(roomId);
+  if (call.size === 0) {
+    calls.delete(roomId);
+    const startedAt = callStartedAt.get(roomId);
+    callStartedAt.delete(roomId);
+    if (startedAt !== undefined) {
+      const duracion = formatCallDuration(Date.now() - startedAt);
+      void persistAndEmitSystemMessage(io, roomId, `Reunión finalizada · ${duracion}`);
+    }
+  }
   io.to(roomId).except(socketId).emit('call:peer-left', { roomId, uid });
 }
 
@@ -54,6 +115,7 @@ export function removeSocketFromAllCalls(io: Server, uid: string, socketId: stri
 
 export function deleteCall(roomId: string): void {
   calls.delete(roomId);
+  callStartedAt.delete(roomId);
 }
 
 export function registerCallHandlers(
@@ -72,6 +134,7 @@ export function registerCallHandlers(
       }
 
       const call = calls.get(roomId) ?? new Map<string, CallEntry>();
+      const isFirstParticipant = call.size === 0;
       calls.set(roomId, call);
 
       // Otra pestaña o dispositivo del mismo usuario: la conexión nueva toma su lugar.
@@ -91,6 +154,11 @@ export function registerCallHandlers(
         socketId: socket.id,
       };
       call.set(user.uid, entry);
+
+      if (isFirstParticipant) {
+        callStartedAt.set(roomId, Date.now());
+        void persistAndEmitSystemMessage(io, roomId, 'Llamada iniciada');
+      }
 
       const peers = [...call.values()].filter((peer) => peer.uid !== user.uid).map(toPeer);
       socket.to(roomId).except(previous?.socketId ?? []).emit('call:peer-joined', { roomId, ...toPeer(entry) });

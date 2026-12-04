@@ -19,6 +19,7 @@ const io = new Server(httpServer, {
 
 type Participant = { uid: string; nombre: string; username: string | null; avatar: string | null; device: string | null };
 type AuthUser = Participant & { email: string | null; name: string };
+type MessageTipo = 'user' | 'system';
 type RealtimeMessage = {
   id: string;
   roomId: string;
@@ -26,6 +27,7 @@ type RealtimeMessage = {
   autorNombre: string;
   texto: string;
   createdAt: string;
+  tipo?: MessageTipo;
 };
 type AckPayload = {
   ok: boolean;
@@ -471,6 +473,7 @@ async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<v
       autorId: user.uid,
       autorNombre: user.nombre,
       texto,
+      tipo: 'user',
       createdAt,
     });
     batch.update(roomRef, { updatedAt: createdAt });
@@ -486,6 +489,7 @@ async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<v
       autorId: user.uid,
       autorNombre: user.nombre,
       texto,
+      tipo: 'user',
       createdAt: timestamp.toDate().toISOString(),
     };
     io.to(roomId).emit('chat:message', message);
@@ -634,6 +638,7 @@ io.on('connection', (socket: Socket) => {
             autorNombre: data.autorNombre,
             texto: data.texto,
             createdAt: timestamp.toDate().toISOString(),
+            tipo: data.tipo === 'system' ? 'system' : 'user',
           };
         })
         .reverse();

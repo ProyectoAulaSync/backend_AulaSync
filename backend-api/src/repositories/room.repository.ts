@@ -39,6 +39,7 @@ function toMessage(doc: DocumentSnapshot<DocumentData>): Message {
     autorNombre: data.autorNombre,
     texto: data.texto,
     createdAt: toISOString(data.createdAt),
+    tipo: data.tipo === 'system' ? 'system' : 'user',
   };
 }
 
@@ -240,7 +241,7 @@ export async function saveMessage(roomId: string, autorId: string, autorNombre: 
 
     const ref = db.collection(ROOMS).doc(roomId).collection('messages').doc();
     const now = FieldValue.serverTimestamp();
-    await ref.set({ id: ref.id, roomId, autorId, autorNombre, texto, createdAt: now });
+    await ref.set({ id: ref.id, roomId, autorId, autorNombre, texto, tipo: 'user', createdAt: now });
 
     await db.collection(ROOMS).doc(roomId).update({ updatedAt: now });
 
