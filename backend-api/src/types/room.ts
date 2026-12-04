@@ -18,6 +18,7 @@ export interface RoomMemberProfile {
   uid: string;
   nombre: string;
   username: string;
+  avatar: string | null;
   esAnfitrion: boolean;
   esSilenciado: boolean;
 }

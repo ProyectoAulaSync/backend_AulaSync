@@ -6,6 +6,8 @@ info:
     API REST de AulaSync: autenticación, perfiles, salas y mensajes con historial paginado.
     No hay rutas REST de login ni logout: esas operaciones se realizan con el SDK cliente de Firebase
     Authentication. La API recibe y valida Firebase ID tokens en rutas protegidas.
+    El chat, la presencia y la señalización de videollamada usan Socket.IO (servicio backend-realtime);
+    sus eventos se documentan en docs/EVENTOS_TIEMPO_REAL.md del repositorio.
 paths:
   /health:
     get:
@@ -267,11 +269,13 @@ paths:
                 - uid: uid-1
                   nombre: Ana Pérez
                   username: ana
+                  avatar: avatar-1
                   esAnfitrion: true
                   esSilenciado: false
                 - uid: uid-2
                   nombre: Luis Soto
                   username: luis
+                  avatar: null
                   esAnfitrion: false
                   esSilenciado: true
         '401': { description: No autorizado }
@@ -379,6 +383,40 @@ paths:
         '403': { description: No pertenece a la sala (NOT_ROOM_MEMBER) }
         '404': { description: Sala no encontrada }
         '400': { description: Cursor de paginación inválido }
+  /api/webrtc/ice-servers:
+    get:
+      tags: [Videollamada]
+      summary: Obtener los servidores STUN/TURN para RTCPeerConnection
+      description: |
+        Los valores salen de las variables de entorno STUN_URLS, TURN_URLS, TURN_USERNAME y TURN_CREDENTIAL.
+        TURN solo se incluye si las tres variables TURN_* están definidas. La respuesta no se debe cachear.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Configuración lista para usar en new RTCPeerConnection
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iceServers]
+                properties:
+                  iceServers:
+                    type: array
+                    items:
+                      type: object
+                      required: [urls]
+                      properties:
+                        urls: { type: array, items: { type: string } }
+                        username: { type: string }
+                        credential: { type: string }
+              example:
+                iceServers:
+                  - urls: ['stun:stun.l.google.com:19302']
+                  - urls: ['turn:turn.example.com:3478']
+                    username: usuario
+                    credential: clave
+        '401': { description: 'No autorizado (NO_TOKEN / INVALID_TOKEN)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: 'Perfil incompleto (PROFILE_INCOMPLETE)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 components:
   securitySchemes:
     bearerAuth:
@@ -423,6 +461,7 @@ components:
         uid: { type: string }
         nombre: { type: string }
         username: { type: string }
+        avatar: { type: string, nullable: true }
         esAnfitrion: { type: boolean }
         esSilenciado: { type: boolean }
     Message:

@@ -1,0 +1,160 @@
+import type { Server, Socket } from 'socket.io';
+
+/** Llamada WebRTC (malla): quién está transmitiendo en cada sala y relevo de señalización. */
+
+type CallUser = { uid: string; nombre: string; username: string | null; avatar: string | null };
+type Peer = CallUser & { audio: boolean; video: boolean };
+type CallEntry = Peer & { socketId: string };
+type CallAck = (payload: Record<string, unknown>) => void;
+
+/** roomId -> uid -> conexión activa en la llamada (una sola por usuario y sala). */
+const calls = new Map<string, Map<string, CallEntry>>();
+
+const SIGNALS = {
+  'webrtc-offer': 'offer',
+  'webrtc-answer': 'answer',
+  'webrtc-ice-candidate': 'candidate',
+} as const;
+
+function asObject(input: unknown): Record<string, unknown> {
+  return input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function toPeer({ socketId: _socketId, ...peer }: CallEntry): Peer {
+  return peer;
+}
+
+function fail(socket: Socket, code: string, message: string, roomId: string, ack?: unknown): void {
+  const payload = { code, message, roomId };
+  socket.emit('call:error', payload);
+  if (typeof ack === 'function') (ack as CallAck)({ ok: false, ...payload });
+}
+
+function succeed(ack: unknown, payload: Record<string, unknown>): void {
+  if (typeof ack === 'function') (ack as CallAck)({ ok: true, ...payload });
+}
+
+/** Saca de la llamada a la conexión indicada y avisa al resto. No hace nada si no estaba. */
+export function removeFromCall(io: Server, roomId: string, uid: string, socketId: string): void {
+  const call = calls.get(roomId);
+  if (call?.get(uid)?.socketId !== socketId) return;
+
+  call.delete(uid);
+  if (call.size === 0) calls.delete(roomId);
+  io.to(roomId).except(socketId).emit('call:peer-left', { roomId, uid });
+}
+
+export function removeSocketFromAllCalls(io: Server, uid: string, socketId: string): void {
+  for (const roomId of [...calls.keys()]) removeFromCall(io, roomId, uid, socketId);
+}
+
+export function deleteCall(roomId: string): void {
+  calls.delete(roomId);
+}
+
+export function registerCallHandlers(
+  io: Server,
+  socket: Socket,
+  user: CallUser,
+  enqueue: (task: () => void) => void,
+): void {
+  socket.on('call:join', (input: unknown, ack?: unknown) => {
+    enqueue(() => {
+      const data = asObject(input);
+      const roomId = text(data.roomId);
+      if (!roomId || !socket.rooms.has(roomId)) {
+        fail(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de unirte a la llamada', roomId, ack);
+        return;
+      }
+
+      const call = calls.get(roomId) ?? new Map<string, CallEntry>();
+      calls.set(roomId, call);
+
+      // Otra pestaña o dispositivo del mismo usuario: la conexión nueva toma su lugar.
+      const previous = call.get(user.uid);
+      if (previous && previous.socketId !== socket.id) {
+        io.to(previous.socketId).emit('call:replaced', { roomId });
+        io.to(roomId).except([previous.socketId, socket.id]).emit('call:peer-left', { roomId, uid: user.uid });
+      }
+
+      const entry: CallEntry = {
+        uid: user.uid,
+        nombre: user.nombre,
+        username: user.username,
+        avatar: user.avatar,
+        audio: data.audio === true,
+        video: data.video === true,
+        socketId: socket.id,
+      };
+      call.set(user.uid, entry);
+
+      const peers = [...call.values()].filter((peer) => peer.uid !== user.uid).map(toPeer);
+      socket.to(roomId).except(previous?.socketId ?? []).emit('call:peer-joined', { roomId, ...toPeer(entry) });
+      succeed(ack, { roomId, peers });
+    });
+  });
+
+  socket.on('call:leave', (input: unknown, ack?: unknown) => {
+    enqueue(() => {
+      const roomId = text(asObject(input).roomId);
+      removeFromCall(io, roomId, user.uid, socket.id);
+      succeed(ack, { roomId });
+    });
+  });
+
+  socket.on('media:state', (input: unknown, ack?: unknown) => {
+    enqueue(() => {
+      const data = asObject(input);
+      const roomId = text(data.roomId);
+      const entry = calls.get(roomId)?.get(user.uid);
+      if (!entry || entry.socketId !== socket.id) {
+        fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+        return;
+      }
+
+      if (typeof data.audio === 'boolean') entry.audio = data.audio;
+      if (typeof data.video === 'boolean') entry.video = data.video;
+      const state = { roomId, uid: user.uid, audio: entry.audio, video: entry.video };
+      socket.to(roomId).emit('media:state-changed', state);
+      succeed(ack, state);
+    });
+  });
+
+  for (const [event, field] of Object.entries(SIGNALS)) {
+    socket.on(event, (input: unknown, ack?: unknown) => {
+      enqueue(() => {
+        const data = asObject(input);
+        const roomId = text(data.roomId);
+        const targetUid = text(data.targetUid);
+        if (!targetUid || targetUid === user.uid || data[field] === undefined) {
+          fail(socket, 'INVALID_SIGNAL', `Se requieren roomId, targetUid y ${field}`, roomId, ack);
+          return;
+        }
+
+        const call = calls.get(roomId);
+        const sender = call?.get(user.uid);
+        const target = call?.get(targetUid);
+        if (!socket.rooms.has(roomId) || sender?.socketId !== socket.id) {
+          fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+          return;
+        }
+        if (!target) {
+          fail(socket, 'PEER_NOT_AVAILABLE', 'El participante ya no está en la llamada', roomId, ack);
+          return;
+        }
+
+        io.to(target.socketId).emit(event, {
+          roomId,
+          fromUid: user.uid,
+          fromName: user.nombre,
+          [field]: data[field],
+        });
+        succeed(ack, { roomId, targetUid });
+      });
+    });
+  }
+}

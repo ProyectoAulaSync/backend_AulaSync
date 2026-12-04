@@ -225,6 +225,7 @@ export async function listMembers(roomId: string): Promise<RoomMemberProfile[]> 
         uid,
         nombre,
         username,
+        avatar: typeof profile?.avatar === 'string' ? profile.avatar : null,
         esAnfitrion: uid === hostId,
         esSilenciado: uid !== hostId && silenciados.has(uid),
       };

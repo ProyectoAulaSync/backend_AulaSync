@@ -28,6 +28,8 @@ En macOS/Linux, usa `cp` en lugar de `Copy-Item`.
 | `FIREBASE_CLIENT_EMAIL` | API y realtime | Correo de la cuenta de servicio |
 | `FIREBASE_PRIVATE_KEY` | API y realtime | Clave privada de la cuenta de servicio |
 | `PORT` | API o realtime local | Puerto del proceso; por defecto 3001 para API y 3002 para realtime |
+| `STUN_URLS` | API | Servidores STUN separados por comas; por defecto el STUN público de Google |
+| `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | API | Servidor TURN; se entrega solo si las tres están definidas |
 | `API_PORT` | Compose | Puerto publicado para la API; por defecto 3001 |
 | `REALTIME_PORT` | Compose | Puerto publicado para Socket.IO; por defecto 3002 |
 
@@ -73,6 +75,8 @@ Lista de verificación para `AUL-239`:
 - [ ] Crear dos **Web Services** de tipo Docker: uno con Root Directory `backend-api` y otro con Root Directory `backend-realtime`.
 - [ ] Confirmar que cada servicio construye su `Dockerfile` desde su Root Directory y que el runtime usa la etapa `production`.
 - [ ] Configurar en **Environment** de ambos servicios `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL` y `FIREBASE_PRIVATE_KEY` con valores reales de Firebase; no subirlos al repositorio.
+- [ ] Configurar en el servicio de la API `STUN_URLS`, `TURN_URLS`, `TURN_USERNAME` y `TURN_CREDENTIAL`.
+- [ ] Probar una videollamada entre dos redes distintas (por ejemplo, Wi-Fi y datos móviles) para verificar TURN.
 - [ ] No fijar `PORT` en Render: dejar que Render inyecte el puerto. Los servicios usan 3001/3002 como valores por defecto para desarrollo y Compose.
 - [ ] Configurar el Health Check Path de ambos servicios como `/health`.
 - [ ] Desplegar y comprobar `https://<api-service>/health`, `https://<api-service>/api-docs` y `https://<realtime-service>/health`.
