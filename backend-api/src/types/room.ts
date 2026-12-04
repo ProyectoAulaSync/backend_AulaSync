@@ -30,4 +30,5 @@ export interface Message {
   autorNombre: string;
   texto: string;
   createdAt: string;
+  tipo?: 'user' | 'system';
 }
