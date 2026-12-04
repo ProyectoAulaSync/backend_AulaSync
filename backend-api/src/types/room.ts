@@ -2,6 +2,7 @@ export interface Room {
   id: string;
   nombre: string;
   anfitriónId: string;
+  silenciados?: string[];
   createdAt: unknown;
   updatedAt: unknown;
 }
@@ -17,7 +18,9 @@ export interface RoomMemberProfile {
   uid: string;
   nombre: string;
   username: string;
+  avatar: string | null;
   esAnfitrion: boolean;
+  esSilenciado: boolean;
 }
 
 export interface Message {

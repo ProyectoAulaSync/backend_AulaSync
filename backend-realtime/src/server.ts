@@ -4,6 +4,7 @@ import { Server, type Socket } from 'socket.io';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import cors from 'cors';
 import { auth, db } from './config/firebase';
+import { deleteCall, registerCallHandlers, removeFromCall, removeSocketFromAllCalls } from './call';
 
 const app = express();
 app.use(cors());
@@ -16,7 +17,7 @@ const io = new Server(httpServer, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
 });
 
-type Participant = { uid: string; nombre: string; username: string | null; device: string | null };
+type Participant = { uid: string; nombre: string; username: string | null; avatar: string | null; device: string | null };
 type AuthUser = Participant & { email: string | null; name: string };
 type RealtimeMessage = {
   id: string;
@@ -34,6 +35,9 @@ type AckPayload = {
   roomId?: string;
   participants?: Participant[];
   members?: Participant[];
+  silenciados?: string[];
+  targetUid?: string;
+  muted?: boolean;
   id?: string;
   messages?: RealtimeMessage[];
 };
@@ -56,11 +60,14 @@ async function verifyToken(token: string, device: unknown): Promise<AuthUser> {
     'Usuario';
   const username = typeof profile?.username === 'string' ? profile.username : null;
 
+  const avatar = typeof profile?.avatar === 'string' ? profile.avatar : null;
+
   return {
     uid: decoded.uid,
     email: decoded.email ?? null,
     nombre,
     username,
+    avatar,
     device: typeof device === 'string' ? device : null,
     name: nombre,
   };
@@ -73,6 +80,17 @@ function getRoomId(input: unknown): string {
     return typeof roomId === 'string' ? roomId.trim() : '';
   }
   return '';
+}
+
+function getTargetUid(input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const targetUid = 'targetUid' in input ? input.targetUid : 'memberUid' in input ? input.memberUid : '';
+  return typeof targetUid === 'string' ? targetUid.trim() : '';
+}
+
+function getMuted(input: unknown): boolean | null {
+  if (!input || typeof input !== 'object' || !('muted' in input)) return null;
+  return typeof input.muted === 'boolean' ? input.muted : null;
 }
 
 function getText(input: unknown): string {
@@ -140,7 +158,13 @@ function participantsInRoom(roomId: string): Participant[] {
     const socketId = socketIds.values().next().value;
     const user = socketId ? userBySocket.get(socketId) : undefined;
     if (user) {
-      participants.push({ uid: user.uid, nombre: user.nombre, username: user.username, device: user.device });
+      participants.push({
+        uid: user.uid,
+        nombre: user.nombre,
+        username: user.username,
+        avatar: user.avatar,
+        device: user.device,
+      });
     }
   }
   return participants;
@@ -174,10 +198,23 @@ async function joinRoom(socket: Socket, input: unknown, ack?: Ack): Promise<void
     }
 
     const user = socket.data.user as AuthUser;
+    const hostId = roomSnapshot.get('anfitriónId');
+    const memberSnapshot = await db.collection('rooms').doc(roomId).collection('members').doc(user.uid).get();
+    if (user.uid !== hostId && !memberSnapshot.exists) {
+      emitRoomError(socket, 'FORBIDDEN', 'No perteneces a esta sala o fuiste expulsado.', roomId, ack);
+      return;
+    }
+
+    const storedSilenciados = roomSnapshot.get('silenciados');
+    const silenciados = Array.isArray(storedSilenciados)
+      ? storedSilenciados.filter((uid): uid is string => typeof uid === 'string')
+      : [];
+    // La conexión pudo cerrarse mientras se consultaba Firestore: no dejar un participante fantasma.
+    if (!socket.connected) return;
     await socket.join(roomId);
     const isNewParticipant = addSocketToRoom(roomId, user, socket.id);
     const participants = participantsInRoom(roomId);
-    socket.emit('room:joined', { roomId, participants });
+    socket.emit('room:joined', { roomId, participants, silenciados });
 
     if (isNewParticipant) {
       socket.to(roomId).emit('room:user-joined', {
@@ -185,6 +222,7 @@ async function joinRoom(socket: Socket, input: unknown, ack?: Ack): Promise<void
         uid: user.uid,
         nombre: user.nombre,
         username: user.username,
+        avatar: user.avatar,
         device: user.device,
       });
       socket.to(roomId).emit('user-joined', {
@@ -199,8 +237,10 @@ async function joinRoom(socket: Socket, input: unknown, ack?: Ack): Promise<void
       roomId,
       participants,
       members: participants,
+      silenciados,
     });
-  } catch {
+  } catch (error) {
+    console.error('Error al ingresar a la sala:', error);
     emitRoomError(socket, 'ROOM_JOIN_FAILED', 'No se pudo ingresar a la sala', roomId, ack);
   }
 }
@@ -218,6 +258,7 @@ async function leaveRoom(socket: Socket, input: unknown, ack?: Ack): Promise<voi
   }
 
   const user = socket.data.user as AuthUser;
+  removeFromCall(io, roomId, user.uid, socket.id);
   try {
     await socket.leave(roomId);
   } catch {
@@ -238,17 +279,149 @@ async function leaveRoom(socket: Socket, input: unknown, ack?: Ack): Promise<voi
   ack?.({ ok: true, roomId });
 }
 
+async function kickMember(socket: Socket, input: unknown, ack?: Ack): Promise<void> {
+  const roomId = getRoomId(input);
+  const targetUid = getTargetUid(input);
+  if (!roomId) {
+    emitRoomError(socket, 'ROOM_ID_REQUIRED', 'El ID de la sala es obligatorio', undefined, ack);
+    return;
+  }
+  if (!targetUid) {
+    emitRoomError(socket, 'TARGET_UID_REQUIRED', 'El UID del participante es obligatorio', roomId, ack);
+    return;
+  }
+
+  try {
+    const roomRef = db.collection('rooms').doc(roomId);
+    const roomSnapshot = await roomRef.get();
+    if (!roomSnapshot.exists) {
+      emitRoomError(socket, 'ROOM_NOT_FOUND', 'Sala no encontrada', roomId, ack);
+      return;
+    }
+
+    const user = socket.data.user as AuthUser;
+    if (roomSnapshot.get('anfitriónId') !== user.uid) {
+      emitRoomError(socket, 'FORBIDDEN', 'Solo el anfitrión puede sacar participantes', roomId, ack);
+      return;
+    }
+    if (targetUid === user.uid) {
+      emitRoomError(socket, 'CANNOT_KICK_HOST', 'No puedes sacar al anfitrión de la sala', roomId, ack);
+      return;
+    }
+
+    const memberRef = roomRef.collection('members').doc(targetUid);
+    const memberSnapshot = await memberRef.get();
+    if (!memberSnapshot.exists) {
+      emitRoomError(socket, 'MEMBER_NOT_FOUND', 'Miembro no encontrado', roomId, ack);
+      return;
+    }
+
+    const targetSocketIds = [...(socketsByRoom.get(roomId)?.get(targetUid) ?? [])];
+    const targetUser = targetSocketIds
+      .map((socketId) => userBySocket.get(socketId))
+      .find((candidate): candidate is AuthUser => candidate !== undefined);
+    const targetProfileSnapshot = targetUser ? null : await db.collection('users').doc(targetUid).get();
+    const targetProfile = targetProfileSnapshot?.data();
+    const nombre =
+      targetUser?.nombre
+      || [targetProfile?.nombres, targetProfile?.apellidos]
+        .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+        .join(' ')
+      || (typeof targetProfile?.username === 'string' ? targetProfile.username : '')
+      || 'Usuario';
+    const username =
+      targetUser?.username
+      ?? (typeof targetProfile?.username === 'string' ? targetProfile.username : null);
+    const device = targetUser?.device ?? null;
+
+    const batch = db.batch();
+    batch.delete(memberRef);
+    batch.update(roomRef, { silenciados: FieldValue.arrayRemove(targetUid) });
+    await batch.commit();
+
+    const kickedPayload = { roomId, message: 'Has sido expulsado de la sala por el anfitrión.' };
+    for (const targetSocketId of targetSocketIds) {
+      const targetSocket = io.sockets.sockets.get(targetSocketId);
+      if (targetSocket) {
+        targetSocket.emit('room:kicked', kickedPayload);
+        removeFromCall(io, roomId, targetUid, targetSocketId);
+        await targetSocket.leave(roomId);
+      }
+      removeSocketFromRoom(roomId, targetUid, targetSocketId);
+    }
+
+    io.to(roomId).emit('room:user-left', { roomId, uid: targetUid, nombre, username, device });
+    io.to(roomId).emit('user-left', { roomId, uid: targetUid, name: nombre });
+    ack?.({ ok: true, roomId, targetUid });
+  } catch (error) {
+    console.error('Error al expulsar participante de la sala:', error);
+    emitRoomError(socket, 'KICK_FAILED', 'No se pudo sacar al participante de la sala', roomId, ack);
+  }
+}
+
+async function muteMember(socket: Socket, input: unknown, ack?: Ack): Promise<void> {
+  const roomId = getRoomId(input);
+  const targetUid = getTargetUid(input);
+  const muted = getMuted(input);
+  if (!roomId) {
+    emitRoomError(socket, 'ROOM_ID_REQUIRED', 'El ID de la sala es obligatorio', undefined, ack);
+    return;
+  }
+  if (!targetUid) {
+    emitRoomError(socket, 'TARGET_UID_REQUIRED', 'El UID del participante es obligatorio', roomId, ack);
+    return;
+  }
+  if (muted === null) {
+    emitRoomError(socket, 'INVALID_MUTED_VALUE', 'El campo muted debe ser booleano', roomId, ack);
+    return;
+  }
+
+  try {
+    const roomRef = db.collection('rooms').doc(roomId);
+    const roomSnapshot = await roomRef.get();
+    if (!roomSnapshot.exists) {
+      emitRoomError(socket, 'ROOM_NOT_FOUND', 'Sala no encontrada', roomId, ack);
+      return;
+    }
+
+    const user = socket.data.user as AuthUser;
+    if (roomSnapshot.get('anfitriónId') !== user.uid) {
+      emitRoomError(socket, 'FORBIDDEN', 'Solo el anfitrión puede silenciar participantes', roomId, ack);
+      return;
+    }
+    if (targetUid === user.uid) {
+      emitRoomError(socket, 'CANNOT_MUTE_HOST', 'No puedes silenciar al anfitrión de la sala', roomId, ack);
+      return;
+    }
+
+    const memberRef = roomRef.collection('members').doc(targetUid);
+    const memberSnapshot = await memberRef.get();
+    if (!memberSnapshot.exists) {
+      emitRoomError(socket, 'MEMBER_NOT_FOUND', 'Miembro no encontrado', roomId, ack);
+      return;
+    }
+
+    const batch = db.batch();
+    batch.update(roomRef, {
+      silenciados: muted ? FieldValue.arrayUnion(targetUid) : FieldValue.arrayRemove(targetUid),
+    });
+    batch.update(memberRef, { silenciado: muted });
+    await batch.commit();
+
+    io.to(roomId).emit('room:member-muted', { roomId, targetUid, muted });
+    ack?.({ ok: true, roomId, targetUid, muted });
+  } catch (error) {
+    console.error('Error al cambiar el silencio del participante:', error);
+    emitRoomError(socket, 'MUTE_FAILED', 'No se pudo cambiar el silencio del participante', roomId, ack);
+  }
+}
+
 async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<void> {
   const roomId = getRoomId(input);
   if (!roomId) {
     emitChatError(socket, 'ROOM_ID_REQUIRED', 'El ID de la sala es obligatorio', roomId, ack);
     return;
   }
-  if (!socket.rooms.has(roomId)) {
-    emitChatError(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de enviar mensajes', roomId, ack);
-    return;
-  }
-
   const texto = getText(input);
   if (!texto) {
     emitChatError(socket, 'EMPTY_MESSAGE', 'El mensaje no puede estar vacío', roomId, ack);
@@ -264,6 +437,31 @@ async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<v
     }
 
     const user = socket.data.user as AuthUser;
+    if (user.uid !== roomSnapshot.get('anfitriónId')) {
+      const memberSnapshot = await roomRef.collection('members').doc(user.uid).get();
+      if (!memberSnapshot.exists) {
+        emitChatError(socket, 'NOT_IN_ROOM', 'No perteneces a esta sala.', roomId, ack);
+        return;
+      }
+
+      const silenciados = roomSnapshot.get('silenciados');
+      if (Array.isArray(silenciados) && silenciados.includes(user.uid)) {
+        emitChatError(
+          socket,
+          'USER_MUTED',
+          'Has sido silenciado, no puedes enviar mensajes.',
+          roomId,
+          ack,
+        );
+        return;
+      }
+    }
+
+    if (!socket.rooms.has(roomId)) {
+      emitChatError(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de enviar mensajes', roomId, ack);
+      return;
+    }
+
     const messageRef = roomRef.collection('messages').doc();
     const createdAt = FieldValue.serverTimestamp();
     const batch = db.batch();
@@ -293,7 +491,8 @@ async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<v
     io.to(roomId).emit('chat:message', message);
     io.to(roomId).emit('chat-message', message);
     ack?.({ ok: true, id: message.id });
-  } catch {
+  } catch (error) {
+    console.error('Error al enviar el mensaje:', error);
     emitChatError(socket, 'MESSAGE_SEND_FAILED', 'No se pudo enviar el mensaje', roomId, ack);
   }
 }
@@ -334,8 +533,10 @@ async function deleteRoom(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     io.to(roomId).emit('room:deleted', { roomId, message: 'La sala fue eliminada por el anfitrión' });
     io.in(roomId).socketsLeave(roomId);
     socketsByRoom.delete(roomId);
+    deleteCall(roomId);
     ack?.({ ok: true, roomId });
-  } catch {
+  } catch (error) {
+    console.error('Error al eliminar la sala:', error);
     emitRoomError(socket, 'ROOM_DELETE_FAILED', 'No se pudo eliminar la sala', roomId, ack);
   }
 }
@@ -359,18 +560,32 @@ io.on('connection', (socket: Socket) => {
   const user = socket.data.user as AuthUser;
   userBySocket.set(socket.id, user);
 
+  // Entradas, salidas y señalización de una misma conexión se procesan en el orden en que llegan.
+  let queue: Promise<unknown> = Promise.resolve();
+  const enqueue = (task: () => unknown): void => {
+    queue = queue.then(task).catch((error) => console.error('Error al procesar un evento:', error));
+  };
+
   socket.on('room:join', (input: unknown, ack?: Ack) => {
-    void joinRoom(socket, input, ack);
+    enqueue(() => joinRoom(socket, input, ack));
   });
   socket.on('join-room', (input: unknown, ack?: Ack) => {
-    void joinRoom(socket, input, ack);
+    enqueue(() => joinRoom(socket, input, ack));
   });
 
   socket.on('room:leave', (input: unknown, ack?: Ack) => {
-    void leaveRoom(socket, input, ack);
+    enqueue(() => leaveRoom(socket, input, ack));
   });
   socket.on('leave-room', (input: unknown, ack?: Ack) => {
-    void leaveRoom(socket, input, ack);
+    enqueue(() => leaveRoom(socket, input, ack));
+  });
+
+  socket.on('room:kick', (input: unknown, ack?: Ack) => {
+    void kickMember(socket, input, ack);
+  });
+
+  socket.on('room:mute', (input: unknown, ack?: Ack) => {
+    void muteMember(socket, input, ack);
   });
 
   socket.on('chat:send', (input: unknown, ack?: Ack) => {
@@ -423,62 +638,40 @@ io.on('connection', (socket: Socket) => {
         })
         .reverse();
       ack?.({ ok: true, messages });
-    } catch {
+    } catch (error) {
+      console.error('Error al cargar el historial:', error);
       ack?.({ ok: false, code: 'HISTORY_LOAD_FAILED', error: 'No se pudo cargar el historial' });
     }
   });
 
-  /* -------- Signaling WebRTC -------- */
-  socket.on('webrtc-offer', (payload: { roomId: string; targetUid: string; offer: unknown }) => {
-    const targetSocket = findSocketByUid(payload.targetUid);
-    if (targetSocket) {
-      io.to(targetSocket).emit('webrtc-offer', { fromUid: user.uid, fromName: user.name, offer: payload.offer });
-    }
-  });
-
-  socket.on('webrtc-answer', (payload: { roomId: string; targetUid: string; answer: unknown }) => {
-    const targetSocket = findSocketByUid(payload.targetUid);
-    if (targetSocket) {
-      io.to(targetSocket).emit('webrtc-answer', { fromUid: user.uid, answer: payload.answer });
-    }
-  });
-
-  socket.on('webrtc-ice-candidate', (payload: { roomId: string; targetUid: string; candidate: unknown }) => {
-    const targetSocket = findSocketByUid(payload.targetUid);
-    if (targetSocket) {
-      io.to(targetSocket).emit('webrtc-ice-candidate', { fromUid: user.uid, candidate: payload.candidate });
-    }
-  });
+  /* -------- Llamada y señalización WebRTC -------- */
+  registerCallHandlers(io, socket, user, enqueue);
 
   socket.on('disconnect', () => {
-    for (const roomId of roomsForSocket(socket.id)) {
-      const wasLastSocket = removeSocketFromRoom(roomId, user.uid, socket.id);
-      if (wasLastSocket) {
-        io.to(roomId).emit('room:user-left', {
-          roomId,
-          uid: user.uid,
-          nombre: user.nombre,
-          username: user.username,
-          device: user.device,
-        });
-        io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
+    enqueue(() => {
+      removeSocketFromAllCalls(io, user.uid, socket.id);
+      for (const roomId of roomsForSocket(socket.id)) {
+        const wasLastSocket = removeSocketFromRoom(roomId, user.uid, socket.id);
+        if (wasLastSocket) {
+          io.to(roomId).emit('room:user-left', {
+            roomId,
+            uid: user.uid,
+            nombre: user.nombre,
+            username: user.username,
+            device: user.device,
+          });
+          io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
+        }
       }
-    }
-    userBySocket.delete(socket.id);
+      userBySocket.delete(socket.id);
+    });
   });
 
   const reconnectRoomId = socket.handshake.auth?.roomId;
   if (typeof reconnectRoomId === 'string' && reconnectRoomId.trim()) {
-    void joinRoom(socket, reconnectRoomId);
+    enqueue(() => joinRoom(socket, reconnectRoomId));
   }
 });
-
-function findSocketByUid(uid: string): string | undefined {
-  for (const [socketId, user] of userBySocket) {
-    if (user.uid === uid) return socketId;
-  }
-  return undefined;
-}
 
 const port = Number(process.env.PORT) || 3002;
 httpServer.listen(port, () => {
