@@ -1,11 +1,13 @@
 import type { Server, Socket } from 'socket.io';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { db } from './config/firebase';
+import { applyMediaPatch, initialMediaState, parseMediaStatePayload, snapshotMediaPeers, type MediaState } from './callState';
+import { clearSocketRateLimit, consumeSocketRateLimit } from './rateLimit';
 
 /** Llamada WebRTC (malla): quién está transmitiendo en cada sala y relevo de señalización. */
 
 type CallUser = { uid: string; nombre: string; username: string | null; avatar: string | null };
-type Peer = CallUser & { audio: boolean; video: boolean };
+type Peer = CallUser & MediaState;
 type CallEntry = Peer & { socketId: string };
 type CallAck = (payload: Record<string, unknown>) => void;
 
@@ -110,6 +112,7 @@ export function removeFromCall(io: Server, roomId: string, uid: string, socketId
 }
 
 export function removeSocketFromAllCalls(io: Server, uid: string, socketId: string): void {
+  clearSocketRateLimit(socketId);
   for (const roomId of [...calls.keys()]) removeFromCall(io, roomId, uid, socketId);
 }
 
@@ -123,6 +126,7 @@ export function registerCallHandlers(
   socket: Socket,
   user: CallUser,
   enqueue: (task: () => void) => void,
+  now: () => number = Date.now,
 ): void {
   socket.on('call:join', (input: unknown, ack?: unknown) => {
     enqueue(() => {
@@ -144,13 +148,13 @@ export function registerCallHandlers(
         io.to(roomId).except([previous.socketId, socket.id]).emit('call:peer-left', { roomId, uid: user.uid });
       }
 
+      const mediaState = initialMediaState(data.audio, data.video);
       const entry: CallEntry = {
         uid: user.uid,
         nombre: user.nombre,
         username: user.username,
         avatar: user.avatar,
-        audio: data.audio === true,
-        video: data.video === true,
+        ...mediaState,
         socketId: socket.id,
       };
       call.set(user.uid, entry);
@@ -160,7 +164,7 @@ export function registerCallHandlers(
         void persistAndEmitSystemMessage(io, roomId, 'Llamada iniciada');
       }
 
-      const peers = [...call.values()].filter((peer) => peer.uid !== user.uid).map(toPeer);
+      const peers = snapshotMediaPeers(call.values(), user.uid, toPeer);
       socket.to(roomId).except(previous?.socketId ?? []).emit('call:peer-joined', { roomId, ...toPeer(entry) });
       succeed(ack, { roomId, peers });
     });
@@ -176,18 +180,31 @@ export function registerCallHandlers(
 
   socket.on('media:state', (input: unknown, ack?: unknown) => {
     enqueue(() => {
-      const data = asObject(input);
-      const roomId = text(data.roomId);
+      const rateLimit = consumeSocketRateLimit(socket.id, now());
+      const errorRoomId = text(asObject(input).roomId);
+      if (!rateLimit.allowed) {
+        fail(socket, 'RATE_LIMITED', 'Demasiadas actualizaciones de estado de medios', errorRoomId, ack);
+        return;
+      }
+
+      const parsed = parseMediaStatePayload(input);
+      if (!parsed.ok) {
+        fail(socket, 'INVALID_PAYLOAD', 'El payload debe incluir roomId y al menos un campo audio/video booleano', parsed.roomId, ack);
+        return;
+      }
+
+      const roomId = parsed.roomId;
       const entry = calls.get(roomId)?.get(user.uid);
       if (!entry || entry.socketId !== socket.id) {
         fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
         return;
       }
 
-      if (typeof data.audio === 'boolean') entry.audio = data.audio;
-      if (typeof data.video === 'boolean') entry.video = data.video;
+      const update = applyMediaPatch(entry, parsed.patch);
+      entry.audio = update.state.audio;
+      entry.video = update.state.video;
       const state = { roomId, uid: user.uid, audio: entry.audio, video: entry.video };
-      socket.to(roomId).emit('media:state-changed', state);
+      if (update.changed) socket.to(roomId).emit('media:state-changed', state);
       succeed(ack, state);
     });
   });
