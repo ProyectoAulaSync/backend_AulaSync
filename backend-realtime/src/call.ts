@@ -3,6 +3,16 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { db } from './config/firebase';
 import { applyMediaPatch, initialMediaState, parseMediaStatePayload, snapshotMediaPeers, type MediaState } from './callState';
 import { clearSocketRateLimit, consumeSocketRateLimit } from './rateLimit';
+import {
+  clearPresentation,
+  getPresenter,
+  parseScreenPayload,
+  startPresentation,
+  stopPresentation,
+  type Presentation,
+  type PresentationTransition,
+  type StopReason,
+} from './screenShareState';
 
 /** Llamada WebRTC (malla): quién está transmitiendo en cada sala y relevo de señalización. */
 
@@ -15,6 +25,8 @@ type CallAck = (payload: Record<string, unknown>) => void;
 const calls = new Map<string, Map<string, CallEntry>>();
 /** roomId -> timestamp (ms) de inicio de la videollamada activa. */
 const callStartedAt = new Map<string, number>();
+/** roomId -> presentador activo. */
+const presentations = new Map<string, Presentation>();
 
 const SIGNALS = {
   'webrtc-offer': 'offer',
@@ -94,13 +106,26 @@ async function persistAndEmitSystemMessage(io: Server, roomId: string, texto: st
 }
 
 /** Saca de la llamada a la conexión indicada y avisa al resto. No hace nada si no estaba. */
-export function removeFromCall(io: Server, roomId: string, uid: string, socketId: string): void {
+export function removeFromCall(
+  io: Server,
+  roomId: string,
+  uid: string,
+  socketId: string,
+  motivo: StopReason = 'left',
+): void {
   const call = calls.get(roomId);
   if (call?.get(uid)?.socketId !== socketId) return;
 
+  updatePresentation(
+    io,
+    roomId,
+    clearPresentation(roomId, presentations.get(roomId), uid, socketId, motivo),
+    socketId,
+  );
   call.delete(uid);
   if (call.size === 0) {
     calls.delete(roomId);
+    presentations.delete(roomId);
     const startedAt = callStartedAt.get(roomId);
     callStartedAt.delete(roomId);
     if (startedAt !== undefined) {
@@ -111,14 +136,38 @@ export function removeFromCall(io: Server, roomId: string, uid: string, socketId
   io.to(roomId).except(socketId).emit('call:peer-left', { roomId, uid });
 }
 
-export function removeSocketFromAllCalls(io: Server, uid: string, socketId: string): void {
+export function removeSocketFromAllCalls(
+  io: Server,
+  uid: string,
+  socketId: string,
+  motivo: StopReason = 'disconnected',
+): void {
   clearSocketRateLimit(socketId);
-  for (const roomId of [...calls.keys()]) removeFromCall(io, roomId, uid, socketId);
+  for (const roomId of [...calls.keys()]) removeFromCall(io, roomId, uid, socketId, motivo);
 }
 
 export function deleteCall(roomId: string): void {
   calls.delete(roomId);
   callStartedAt.delete(roomId);
+  presentations.delete(roomId);
+}
+
+function updatePresentation(
+  io: Server,
+  roomId: string,
+  transition: PresentationTransition,
+  excludedSocketId?: string,
+): void {
+  if (transition.state) presentations.set(roomId, transition.state);
+  else presentations.delete(roomId);
+
+  if (!transition.stopped) return;
+  const broadcaster = io.to(roomId);
+  if (excludedSocketId) {
+    broadcaster.except(excludedSocketId).emit('screen:stopped', transition.stopped);
+  } else {
+    broadcaster.emit('screen:stopped', transition.stopped);
+  }
 }
 
 export function registerCallHandlers(
@@ -144,6 +193,12 @@ export function registerCallHandlers(
       // Otra pestaña o dispositivo del mismo usuario: la conexión nueva toma su lugar.
       const previous = call.get(user.uid);
       if (previous && previous.socketId !== socket.id) {
+        updatePresentation(
+          io,
+          roomId,
+          clearPresentation(roomId, presentations.get(roomId), user.uid, previous.socketId, 'replaced'),
+          previous.socketId,
+        );
         io.to(previous.socketId).emit('call:replaced', { roomId });
         io.to(roomId).except([previous.socketId, socket.id]).emit('call:peer-left', { roomId, uid: user.uid });
       }
@@ -166,7 +221,7 @@ export function registerCallHandlers(
 
       const peers = snapshotMediaPeers(call.values(), user.uid, toPeer);
       socket.to(roomId).except(previous?.socketId ?? []).emit('call:peer-joined', { roomId, ...toPeer(entry) });
-      succeed(ack, { roomId, peers });
+      succeed(ack, { roomId, peers, presenting: getPresenter(presentations.get(roomId)) });
     });
   });
 
@@ -174,6 +229,85 @@ export function registerCallHandlers(
     enqueue(() => {
       const roomId = text(asObject(input).roomId);
       removeFromCall(io, roomId, user.uid, socket.id);
+      succeed(ack, { roomId });
+    });
+  });
+
+  socket.on('screen:start', (input: unknown, ack?: unknown) => {
+    enqueue(() => {
+      const rateLimit = consumeSocketRateLimit(socket.id, now());
+      const errorRoomId = text(asObject(input).roomId);
+      if (!rateLimit.allowed) {
+        fail(socket, 'RATE_LIMITED', 'Demasiadas acciones de llamada', errorRoomId, ack);
+        return;
+      }
+
+      const parsed = parseScreenPayload(input);
+      if (!parsed.ok) {
+        fail(socket, 'INVALID_PAYLOAD', 'El payload debe incluir un roomId string no vacío', parsed.roomId, ack);
+        return;
+      }
+
+      const { roomId } = parsed;
+      if (!socket.rooms.has(roomId)) {
+        fail(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de compartir pantalla', roomId, ack);
+        return;
+      }
+      if (calls.get(roomId)?.get(user.uid)?.socketId !== socket.id) {
+        fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+        return;
+      }
+
+      const presentation = {
+        uid: user.uid,
+        nombre: user.nombre,
+        socketId: socket.id,
+      };
+      const result = startPresentation(presentations.get(roomId), presentation);
+      if (result.status === 'busy') {
+        fail(socket, 'SCREEN_BUSY', 'Otro participante ya está compartiendo pantalla', roomId, ack);
+        return;
+      }
+
+      presentations.set(roomId, result.state);
+      if (result.status === 'started') {
+        socket.to(roomId).emit('screen:started', {
+          roomId,
+          uid: user.uid,
+          nombre: user.nombre,
+        });
+      }
+      succeed(ack, { roomId });
+    });
+  });
+
+  socket.on('screen:stop', (input: unknown, ack?: unknown) => {
+    enqueue(() => {
+      const rateLimit = consumeSocketRateLimit(socket.id, now());
+      const errorRoomId = text(asObject(input).roomId);
+      if (!rateLimit.allowed) {
+        fail(socket, 'RATE_LIMITED', 'Demasiadas acciones de llamada', errorRoomId, ack);
+        return;
+      }
+
+      const parsed = parseScreenPayload(input);
+      if (!parsed.ok) {
+        fail(socket, 'INVALID_PAYLOAD', 'El payload debe incluir un roomId string no vacío', parsed.roomId, ack);
+        return;
+      }
+
+      const { roomId } = parsed;
+      if (!socket.rooms.has(roomId)) {
+        fail(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de detener la pantalla compartida', roomId, ack);
+        return;
+      }
+      if (calls.get(roomId)?.get(user.uid)?.socketId !== socket.id) {
+        fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+        return;
+      }
+
+      const transition = stopPresentation(roomId, presentations.get(roomId), user.uid, socket.id);
+      updatePresentation(io, roomId, transition, socket.id);
       succeed(ack, { roomId });
     });
   });
