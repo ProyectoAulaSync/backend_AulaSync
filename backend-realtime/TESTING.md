@@ -251,3 +251,22 @@ Configurar Jest o Vitest con `socket.io-client` para probar las propiedades de f
 | RT-8 — Unirse a sala inexistente | ⚠️ Parcial | `join-room` no valida existencia de sala en Firestore; validación en backend-api |
 
 **Conclusión:** Las siete propiedades principales de aislamiento y control de acceso están implementadas en el servidor de tiempo real. RT-8 (validación de existencia de sala en `join-room`) es una mejora opcional; la validación actual se hace en el backend-api antes de que el frontend intente unirse.
+
+---
+
+## US-14 — Escenarios manuales de compartir pantalla
+
+Ejecutar con dos clientes autenticados en la misma sala Socket.IO y ambos dentro de la llamada. Los acks se reciben en el callback del evento emitido.
+
+1. **Inicio:** A emite `screen:start` con `{ roomId }`. A recibe `{ ok: true, roomId }`; B recibe `screen:started` con `{ roomId, uid: uidA, nombre }`.
+2. **Inicio idempotente:** A repite `screen:start`. Recibe ack exitoso; B no recibe otro `screen:started`.
+3. **Sala ocupada:** B emite `screen:start`. B recibe `call:error` y ack `{ ok: false, code: 'SCREEN_BUSY', message, roomId }`; A no recibe evento de inicio.
+4. **Parada explícita:** A emite `screen:stop`. A recibe ack exitoso; B recibe `screen:stopped` con `motivo: 'stopped'`. Si A repite `screen:stop`, recibe ack exitoso y B no recibe otro evento.
+5. **Payload y membresía:** emitir `screen:start` o `screen:stop` con `roomId` ausente/no string debe producir `INVALID_PAYLOAD`. Desde un socket que no está en la sala se espera `NOT_IN_ROOM`; desde la sala pero fuera de la llamada, `NOT_IN_CALL`.
+6. **Rate limit previo a validación:** con una conexión limpia, emitir más de 30 operaciones de pantalla en 10 segundos, incluyendo payloads inválidos. Las primeras 30 consumen límite; la siguiente recibe `RATE_LIMITED` por `call:error` y ack, antes de `INVALID_PAYLOAD`.
+7. **Salida de llamada/sala:** A inicia compartir y luego emite `call:leave`, o sale de la sala con `room:leave`. B recibe una sola parada con `motivo: 'left'`.
+8. **Desconexión:** A inicia compartir y se desconecta. B recibe `screen:stopped` con `motivo: 'disconnected'`.
+9. **Expulsión:** A inicia compartir y el anfitrión lo expulsa. Los participantes restantes reciben `screen:stopped` con `motivo: 'kicked'`.
+10. **Reemplazo:** A inicia compartir y conecta una segunda conexión del mismo UID a la llamada. La anterior recibe `call:replaced`; B recibe parada con `motivo: 'replaced'`. El ack de `call:join` nuevo tiene `presenting: null`; si A sigue compartiendo, debe emitir `screen:start` otra vez.
+11. **Entrada tardía:** mientras A presenta, C entra a la llamada. El ack de `call:join` de C incluye `presenting: { uid: uidA, nombre }`.
+12. **Eliminación de sala:** si la sala se elimina durante una presentación, los clientes reciben `room:deleted`; no se espera `screen:stopped`.

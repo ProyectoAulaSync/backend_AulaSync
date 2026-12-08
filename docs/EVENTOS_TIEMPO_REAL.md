@@ -150,21 +150,27 @@ El video y el audio viajan directamente entre navegadores; el servidor solo inte
 
 | Evento | Dirección | Payload | Quién lo recibe / respuesta |
 |---|---|---|---|
-| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | El cliente debe enviar el estado actual de sus medios; el reemplazo de conexión no conserva el estado anterior. Callback: `{ "ok": true, "roomId", "peers": [Peer] }` |
+| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | El cliente debe enviar el estado actual de sus medios; el reemplazo de conexión no conserva el estado anterior. Callback: `{ "ok": true, "roomId", "peers": [Peer], "presenting": { "uid", "nombre" } | null }` |
 | `call:peer-joined` | Servidor → Cliente | `{ "roomId", ...Peer }` | Los demás sockets de la sala |
 | `call:leave` | Cliente → Servidor | `{ "roomId" }` | Callback: `{ "ok": true, "roomId" }` |
 | `call:peer-left` | Servidor → Cliente | `{ "roomId", "uid" }` | Los sockets restantes de la sala |
 | `call:replaced` | Servidor → Cliente | `{ "roomId" }` | La conexión anterior cuando el mismo usuario entra a la llamada desde otra |
+| `screen:start` | Cliente → Servidor | `{ "roomId" }` | Requiere estar en la sala y ser la conexión activa de la llamada. Ack: `{ "ok": true, "roomId" }` |
+| `screen:started` | Servidor → Cliente | `{ "roomId", "uid", "nombre" }` | Los demás sockets de la sala de llamada |
+| `screen:stop` | Cliente → Servidor | `{ "roomId" }` | Requiere estar en la sala y ser la conexión activa de la llamada. Ack: `{ "ok": true, "roomId" }` |
+| `screen:stopped` | Servidor → Cliente | `{ "roomId", "uid", "motivo" }`; `motivo`: `stopped`, `left`, `disconnected`, `kicked` o `replaced` | Los demás sockets de la sala de llamada |
 | `media:state` | Cliente → Servidor | `{ "roomId", "audio"?: boolean, "video"?: boolean }` | Callback con el estado resultante |
 | `media:state-changed` | Servidor → Cliente | `{ "roomId", "uid", "audio", "video" }` | Los demás sockets de la sala |
 | `webrtc-offer` | Cliente → Servidor → Cliente | Envía `{ "roomId", "targetUid", "offer" }`; llega `{ "roomId", "fromUid", "fromName", "offer" }` | Solo la conexión del destino que está en la llamada |
 | `webrtc-answer` | Igual | Igual, con `answer` | Igual |
 | `webrtc-ice-candidate` | Igual | Igual, con `candidate` | Igual |
-| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED` |
+| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED`, `SCREEN_BUSY` |
 
 `Peer` = `{ "uid", "nombre", "username", "avatar", "audio", "video" }`.
 
 `media:state` requiere un `roomId` string y al menos uno de `audio`/`video` booleano; los payloads inválidos responden `INVALID_PAYLOAD`. Se limita la frecuencia por socket (`RATE_LIMITED`). No se emite `media:state-changed` si no hubo cambio; el ack devuelve el estado actual.
+
+Solo puede presentar un participante a la vez. Repetir `screen:start` para el mismo UID es idempotente; otro UID recibe `SCREEN_BUSY`. `screen:stop` de quien no presenta confirma sin emitir. Los payloads inválidos usan `INVALID_PAYLOAD` y ambos eventos comparten el límite por socket (`RATE_LIMITED`). Al recibir `call:replaced`, el cliente debe enviar `screen:start` de nuevo si sigue compartiendo.
 
 ### Flujo que debe seguir el cliente
 
