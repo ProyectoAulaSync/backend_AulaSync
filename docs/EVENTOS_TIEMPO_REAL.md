@@ -1,197 +1,109 @@
-# Eventos de tiempo real
+# Contrato de eventos en tiempo real
 
-Este contrato describe el servicio `backend-realtime` (Socket.IO). Los payloads se envían como objetos JSON salvo cuando se indica lo contrario. La presencia se mantiene en memoria del proceso; abrir varias conexiones del mismo usuario a una sala no duplica su entrada o salida en la lista de participantes.
+Contrato vigente de `backend-realtime`, contrastado con [`src/server.ts`](../backend-realtime/src/server.ts), [`src/call.ts`](../backend-realtime/src/call.ts), [`src/callState.ts`](../backend-realtime/src/callState.ts), [`src/rateLimit.ts`](../backend-realtime/src/rateLimit.ts) y [`src/screenShareState.ts`](../backend-realtime/src/screenShareState.ts).
 
-## Tabla maestra
+Los payloads de eventos son objetos salvo donde se indica que también se acepta un `roomId` string. Los callbacks de ack son opcionales. Todos los errores, destinatarios y campos descritos aquí corresponden a los handlers actuales.
 
-| Nombre del evento / dato | Dirección | Datos exactos que envía (payload) | Quién lo recibe |
+## Conexión y tipos
+
+### Handshake
+
+El cliente conecta usando `auth` de Socket.IO:
+
+```json
+{ "token": "<Firebase ID token>", "roomId": "sala-123", "device": "web" }
+```
+
+`token` es obligatorio; `roomId` y `device` son opcionales. El servidor verifica el token con Firebase y guarda el usuario en `socket.data.user`. Si no se entrega token, `connect_error.message` es `No se proporcionó token de Firebase`; si no se verifica, es `Token de Firebase inválido o expirado`. Son errores de conexión, no eventos de aplicación ni códigos con ack.
+
+### Tipos de payload
+
+- `Participant`: `{ uid: string, nombre: string, username: string | null, avatar: string | null, device: string | null }`.
+- `Peer`: `{ uid: string, nombre: string, username: string | null, avatar: string | null, audio: boolean, video: boolean }`.
+- Mensaje: `{ id: string, roomId: string, autorId: string, autorNombre: string, texto: string, createdAt: string, tipo?: "user" | "system" }`; `createdAt` es ISO 8601.
+- En las tablas, `roomId`, `uid`, `targetUid`, nombres, mensajes y códigos son strings; `muted`, `audio` y `video` son booleanos donde se validan así. `peers`/`participants` son arreglos de los tipos anteriores. Los campos de señalización se reciben como valores sin esquema validado.
+- El mapa de presencia es en memoria: `roomId -> uid -> Set<socketId>`. El mapa `socketId -> usuario` también es en memoria. La llamada guarda `roomId -> uid -> conexión activa` y estado actual de medios; el presentador se guarda por `roomId`. Estos estados no se comparten entre instancias ni se persisten en Firestore.
+
+## Salas y presencia (`room:*`)
+
+| Evento | Dirección y payload | Destinatario / efecto | Ack y errores |
 |---|---|---|---|
-| `handshake.auth` (no es un evento) | Cliente → Servidor | `{ "token": "<Firebase ID token>", "roomId": "<id opcional para reconectar>", "device": "<dispositivo opcional>" }` | El servidor, durante la autenticación Socket.IO. `token` es obligatorio; `roomId` y `device` son opcionales. |
-| `room:join` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor verifica que el usuario sea anfitrión o miembro activo antes de unir este socket. |
-| `room:joined` | Servidor → Cliente | `{ "roomId": "sala-123", "participants": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" }], "silenciados": ["uid-2"] }` | Solo el socket que acaba de entrar. Incluye participantes conectados y UIDs silenciados. |
-| `room:user-joined` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los demás sockets en esa sala; se emite una sola vez cuando el usuario no tenía otra conexión activa allí. |
-| `room:leave` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor para el socket que solicita salir. |
-| `room:user-left` | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }` | Los sockets que permanecen en la sala, cuando el último socket de ese usuario sale o se desconecta. |
-| `room:kick` | Cliente → Servidor | `{ "roomId": "sala-123", "targetUid": "uid-2" }` (se acepta `memberUid` como alias de `targetUid`) | El servidor; solo el anfitrión puede expulsar a otro miembro activo. |
-| `room:kicked` | Servidor → Cliente | `{ "roomId": "sala-123", "message": "Has sido expulsado de la sala por el anfitrión." }` | Todos los sockets del participante expulsado conectados a esa sala, antes de retirarlos. |
-| `room:mute` | Cliente → Servidor | `{ "roomId": "sala-123", "targetUid": "uid-2", "muted": true }` | El servidor; solo el anfitrión puede cambiar el silencio de otro miembro activo. |
-| `room:member-muted` | Servidor → Cliente | `{ "roomId": "sala-123", "targetUid": "uid-2", "muted": true }` | Todos los sockets conectados a la sala. |
-| `chat:send` | Cliente → Servidor | `{ "roomId": "sala-123", "texto": "Hola" }` | El servidor, que comprueba la pertenencia a sala y persiste el mensaje. El texto se recorta; no puede quedar vacío. |
-| `chat:message` | Servidor → Cliente | `{ "id": "firestore-message-id", "roomId": "sala-123", "autorId": "uid-1", "autorNombre": "Ana Pérez", "texto": "Hola", "createdAt": "2026-11-25T15:00:00.000Z" }` | Todos los sockets conectados a esa sala, incluido el emisor; nunca se emite a otra sala. |
-| `room:delete` | Cliente → Servidor | `{ "roomId": "sala-123" }` (también se acepta `"sala-123"`) | El servidor, que verifica que el UID autenticado sea exactamente el `anfitriónId`. |
-| `room:deleted` | Servidor → Cliente | `{ "roomId": "sala-123", "message": "La sala fue eliminada por el anfitrión" }` | Todos los sockets en esa sala antes de desalojarlos. El servidor elimina mensajes/miembros asociados y la sala. |
-| `connect_error` (error de conexión; no es un evento de aplicación del servidor) | Servidor → Cliente | Error Socket.IO con `message`, por ejemplo `"No se proporcionó token de Firebase"` o `"Token de Firebase inválido o expirado"`. | Solo el cliente cuya conexión no pudo autenticarse. El cliente lo recibe mediante el evento Socket.IO `connect_error`. |
-| `room:error` | Servidor → Cliente | `{ "code": "ROOM_NOT_FOUND", "message": "Sala no encontrada", "roomId": "sala-123" }` | Solo el socket que solicitó la operación fallida. Incluye `FORBIDDEN`, `CANNOT_KICK_HOST`, `CANNOT_MUTE_HOST`, `TARGET_UID_REQUIRED`, `INVALID_MUTED_VALUE`, `MEMBER_NOT_FOUND`, `KICK_FAILED` y `MUTE_FAILED`. `roomId` se omite si no se pudo determinar. |
-| `chat:error` | Servidor → Cliente | `{ "code": "EMPTY_MESSAGE", "message": "El mensaje no puede estar vacío", "roomId": "sala-123" }` | Solo el socket que intentó enviar el mensaje. Incluye `NOT_IN_ROOM` y `USER_MUTED` para usuarios expulsados o silenciados. |
-| `join-room` (alias heredado de `room:join`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:join`. |
-| `user-joined` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto", "members": [{ "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" }] }` | Los demás sockets en la sala cuando entra un usuario nuevo. `members` contiene objetos de participante, no UIDs planos. |
-| `leave-room` (alias heredado de `room:leave`) | Cliente → Servidor | `{ "roomId": "sala-123" }` o `"sala-123"` | El servidor; tiene el mismo comportamiento que `room:leave`. |
-| `user-left` (alias heredado) | Servidor → Cliente | `{ "roomId": "sala-123", "uid": "uid-2", "name": "Luis Soto" }` | Los sockets restantes cuando se retira la última conexión del usuario. |
-| `chat-message` (alias heredado, entrada) | Cliente → Servidor | `{ "roomId": "sala-123", "texto": "Hola" }` | El servidor; tiene el mismo comportamiento que `chat:send`. |
-| `chat-message` (alias heredado, salida) | Servidor → Cliente | El mismo payload que `chat:message`. | Todos los sockets conectados a esa sala. |
-| `chat-history` | Cliente → Servidor | `{ "roomId": "sala-123", "limit": 50 }` (`limit` es opcional) | El servidor, solo si el socket ya pertenece a esa sala. Devuelve el resultado mediante callback Socket.IO, no mediante otro evento. |
+| `room:join` | Cliente → servidor: `{ roomId: string }` o el `roomId` como string. | Verifica sala y membresía; une el socket. | Éxito: `{ ok: true, roomId, participants: Participant[], members: Participant[], silenciados: string[] }`. Error por `room:error` y ack `{ ok: false, code, message, roomId? }`: `ROOM_ID_REQUIRED`, `ROOM_NOT_FOUND`, `FORBIDDEN`, `ROOM_JOIN_FAILED`. |
+| `join-room` **alias** | Cliente → servidor: mismo payload que `room:join`. | Mismo handler que `room:join`. | Mismo ack y errores. |
+| `room:joined` | Servidor → cliente: `{ roomId, participants: Participant[], silenciados: string[] }`. | Solo el socket que acaba de unirse. | No tiene ack propio; el ack de `room:join` incluye además `members`. **NO ENCONTRADO:** estado de medios o `presenting` en este evento. |
+| `room:user-joined` | Servidor → cliente: `{ roomId, uid, nombre, username, avatar, device }`, con los campos de perfil nullable indicados en `Participant`. | Otros sockets de la sala; solo si es la primera conexión activa de ese UID en la sala. | Sin ack. |
+| `user-joined` **alias de salida** | Servidor → cliente: `{ roomId, uid, name, members: Participant[] }`. | Se emite a los otros sockets junto con `room:user-joined`. `members` son objetos, no una lista de UIDs. | Sin ack. |
+| `room:leave` | Cliente → servidor: `{ roomId: string }` o string. | Retira este socket. Si es la última conexión del UID, retira también su presencia y llamada. | Éxito: `{ ok: true, roomId }`, incluso si el socket ya no estaba en la sala. Errores `room:error`: `ROOM_ID_REQUIRED`, `ROOM_LEAVE_FAILED`. |
+| `leave-room` **alias** | Cliente → servidor: mismo payload que `room:leave`. | Mismo handler. | Mismo ack y errores. |
+| `room:user-left` | Servidor → cliente: `{ roomId, uid, nombre, username, device }`. | Sockets restantes de la sala, cuando sale la última conexión del UID. | Sin ack. |
+| `user-left` **alias de salida** | Servidor → cliente: `{ roomId, uid, name }`. | Se emite junto con `room:user-left`. | Sin ack. |
+| `room:kick` | Cliente → servidor: `{ roomId: string, targetUid: string }`; `memberUid` se acepta como alias de `targetUid`. | Solo el anfitrión puede expulsar. Notifica y retira todas las conexiones del objetivo. | Éxito: `{ ok: true, roomId, targetUid }`. Errores `room:error`: `ROOM_ID_REQUIRED`, `TARGET_UID_REQUIRED`, `ROOM_NOT_FOUND`, `FORBIDDEN`, `CANNOT_KICK_HOST`, `MEMBER_NOT_FOUND`, `KICK_FAILED`. |
+| `room:kicked` | Servidor → cliente: `{ roomId, message }`. | Cada socket del miembro expulsado, antes de retirarlo. | Sin ack. |
+| `room:mute` | Cliente → servidor: `{ roomId: string, targetUid: string, muted: boolean }`. | Solo el anfitrión puede cambiar el silencio de un miembro. | Éxito: `{ ok: true, roomId, targetUid, muted }`. Errores `room:error`: `ROOM_ID_REQUIRED`, `TARGET_UID_REQUIRED`, `INVALID_MUTED_VALUE`, `ROOM_NOT_FOUND`, `FORBIDDEN`, `CANNOT_MUTE_HOST`, `MEMBER_NOT_FOUND`, `MUTE_FAILED`. |
+| `room:member-muted` | Servidor → cliente: `{ roomId, targetUid, muted }`. | Todos los sockets de la sala. | Sin ack. |
+| `room:delete` | Cliente → servidor: `{ roomId: string }` o string. | Solo el anfitrión. Borra sala, miembros y mensajes; limpia mapas locales y desaloja los sockets. | Éxito: `{ ok: true, roomId }`. Errores `room:error`: `ROOM_ID_REQUIRED`, `ROOM_NOT_FOUND`, `FORBIDDEN`, `ROOM_DELETE_FAILED`. |
+| `room:deleted` | Servidor → cliente: `{ roomId, message }`. | Todos los sockets de la sala antes del desalojo. | Sin ack. La eliminación limpia estado de llamada/presentación sin emitir `screen:stopped`. |
+| `room:error` | Servidor → cliente: `{ code, message, roomId? }`. | Solo el socket que pidió la operación fallida. `roomId` se omite si no se pudo determinar. | Ack de la operación: `{ ok: false, code, message, roomId? }`. Códigos: los listados en las filas de salas. |
 
-> **Errores:** no se emite un evento de aplicación llamado literalmente `error`. Para cumplir el flujo de error de Socket.IO, escucha `connect_error` durante el handshake y `room:error` / `chat:error` para errores de operaciones ya conectadas.
->
-> Los clientes heredados pueden usar los alias listados arriba. No escuches simultáneamente el alias y el evento canónico para la misma acción: el servidor emite ambos eventos de salida de chat/presencia y el cliente podría procesar duplicados.
+Una conexión adicional del mismo UID no genera otro `room:user-joined`; el usuario se anuncia como salido solo cuando se retira su último socket de la sala.
 
-## Ejemplos de uso
+## Chat e historial (`chat:*`)
 
-### Autenticación y reconexión
-
-`roomId` se incluye en el handshake únicamente cuando el cliente desea reingresar automáticamente a la sala activa tras reconectarse. El servidor vuelve a comprobar que la sala exista y que el usuario siga siendo anfitrión o miembro activo; en caso contrario emite `room:error` con `FORBIDDEN`.
-
-```json
-{
-  "auth": {
-    "token": "<Firebase ID token>",
-    "roomId": "sala-123",
-    "device": "web"
-  }
-}
-```
-
-### Ingreso y presencia
-
-Cliente:
-
-```json
-{ "roomId": "sala-123" }
-```
-
-Confirmación privada al socket que se unió:
-
-```json
-{
-  "roomId": "sala-123",
-  "participants": [
-    { "uid": "uid-1", "nombre": "Ana Pérez", "username": "ana", "avatar": null, "device": "web" },
-    { "uid": "uid-2", "nombre": "Luis Soto", "username": null, "device": null }
-  ]
-}
-```
-
-Aviso al resto de participantes:
-
-```json
-{
-  "roomId": "sala-123",
-  "uid": "uid-2",
-  "nombre": "Luis Soto",
-  "username": null,
-  "device": null
-}
-```
-
-`room:leave` usa `{ "roomId": "sala-123" }`. Al salir el último socket de ese usuario, los miembros restantes reciben:
-
-```json
-{
-  "roomId": "sala-123",
-  "uid": "uid-2",
-  "nombre": "Luis Soto",
-  "username": null,
-  "device": null
-}
-```
-
-La desconexión de transporte ejecuta la misma limpieza de presencia que `room:leave`. Si el usuario no es anfitrión y ya no existe en `rooms/{roomId}/members/{uid}`, `room:join` se rechaza con `FORBIDDEN` y no se une ningún socket.
-
-### Expulsión y silencio
-
-El anfitrión expulsa un miembro enviando `{ "roomId": "sala-123", "targetUid": "uid-2" }` con `room:kick`. El servidor elimina el documento del miembro y su UID de `silenciados`, notifica a cada socket activo de esa persona con `room:kicked`, los retira de la sala y emite `room:user-left` al resto. No se puede expulsar al anfitrión (`CANNOT_KICK_HOST`). El callback exitoso es `{ "ok": true, "roomId": "sala-123", "targetUid": "uid-2" }`.
-
-El anfitrión silencia o rehabilita a un miembro enviando `{ "roomId": "sala-123", "targetUid": "uid-2", "muted": true }` con `room:mute`. El servidor actualiza `rooms/{roomId}.silenciados` y `members/{uid}.silenciado`, y emite `room:member-muted` a todos los participantes. No se puede silenciar al anfitrión (`CANNOT_MUTE_HOST`). El callback exitoso es `{ "ok": true, "roomId": "sala-123", "targetUid": "uid-2", "muted": true }`.
-
-`chat:send` rechaza con `NOT_IN_ROOM` a usuarios que ya no tienen membresía activa y con `USER_MUTED` a quienes figuran en `silenciados`; en ambos casos no guarda ni emite el mensaje.
-
-### Chat
-
-El cliente envía:
-
-```json
-{ "roomId": "sala-123", "texto": "Hola a todos" }
-```
-
-Después de guardar en Firestore, el servidor emite a esa sala:
-
-```json
-{
-  "id": "firestore-message-id",
-  "roomId": "sala-123",
-  "autorId": "uid-1",
-  "autorNombre": "Ana Pérez",
-  "texto": "Hola a todos",
-  "createdAt": "2026-11-25T15:00:00.000Z"
-}
-```
-
-Los mensajes se guardan bajo `rooms/{roomId}/messages/{messageId}` con fecha de servidor y se distribuyen exclusivamente con `io.to(roomId)`. Si el socket no pertenece a la sala, el error es `NOT_IN_ROOM`; si `texto.trim()` está vacío, el error es `EMPTY_MESSAGE`.
-
-### Eliminar sala
-
-El cliente anfitrión envía `{ "roomId": "sala-123" }` con `room:delete`. Tras comprobar permisos y eliminar los documentos relacionados, el servidor emite `room:deleted` a los participantes de esa sala y luego los desaloja. Una petición de otro usuario recibe `room:error` con código `FORBIDDEN`.
-
-### Historial y señalización WebRTC
-
-El historial en tiempo real es una solicitud con callback Socket.IO:
-
-```json
-{ "roomId": "sala-123", "limit": 50 }
-```
-
-Respuesta exitosa del callback: `{ "ok": true, "messages": [{ "id": "...", "roomId": "sala-123", "autorId": "uid-1", "autorNombre": "Ana Pérez", "texto": "Hola", "createdAt": "2026-11-25T15:00:00.000Z" }] }`. El servidor limita el tamaño a 100 y solo permite consultar al socket que pertenece a la sala.
-
-## Videollamada (WebRTC en malla)
-
-El video y el audio viajan directamente entre navegadores; el servidor solo intercambia la señalización. Los servidores STUN/TURN se piden a la API: `GET /api/webrtc/ice-servers`.
-
-### Eventos
-
-| Evento | Dirección | Payload | Quién lo recibe / respuesta |
+| Evento | Dirección y payload | Destinatario / efecto | Ack y errores |
 |---|---|---|---|
-| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | El cliente debe enviar el estado actual de sus medios; el reemplazo de conexión no conserva el estado anterior. Callback: `{ "ok": true, "roomId", "peers": [Peer], "presenting": { "uid", "nombre" } | null }` |
-| `call:peer-joined` | Servidor → Cliente | `{ "roomId", ...Peer }` | Los demás sockets de la sala |
-| `call:leave` | Cliente → Servidor | `{ "roomId" }` | Callback: `{ "ok": true, "roomId" }` |
-| `call:peer-left` | Servidor → Cliente | `{ "roomId", "uid" }` | Los sockets restantes de la sala |
-| `call:replaced` | Servidor → Cliente | `{ "roomId" }` | La conexión anterior cuando el mismo usuario entra a la llamada desde otra |
-| `screen:start` | Cliente → Servidor | `{ "roomId" }` | Requiere estar en la sala y ser la conexión activa de la llamada. Ack: `{ "ok": true, "roomId" }` |
-| `screen:started` | Servidor → Cliente | `{ "roomId", "uid", "nombre" }` | Los demás sockets de la sala de llamada |
-| `screen:stop` | Cliente → Servidor | `{ "roomId" }` | Requiere estar en la sala y ser la conexión activa de la llamada. Ack: `{ "ok": true, "roomId" }` |
-| `screen:stopped` | Servidor → Cliente | `{ "roomId", "uid", "motivo" }`; `motivo`: `stopped`, `left`, `disconnected`, `kicked` o `replaced` | Los demás sockets de la sala de llamada |
-| `media:state` | Cliente → Servidor | `{ "roomId", "audio"?: boolean, "video"?: boolean }` | Callback con el estado resultante |
-| `media:state-changed` | Servidor → Cliente | `{ "roomId", "uid", "audio", "video" }` | Los demás sockets de la sala |
-| `webrtc-offer` | Cliente → Servidor → Cliente | Envía `{ "roomId", "targetUid", "offer" }`; llega `{ "roomId", "fromUid", "fromName", "offer" }` | Solo la conexión del destino que está en la llamada |
-| `webrtc-answer` | Igual | Igual, con `answer` | Igual |
-| `webrtc-ice-candidate` | Igual | Igual, con `candidate` | Igual |
-| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED`, `SCREEN_BUSY` |
+| `chat:send` | Cliente → servidor: `{ roomId: string, texto: string }`. | Comprueba sala, membresía, silencio y presencia del socket; persiste el mensaje. | Éxito: `{ ok: true, id }`. Error por `chat:error`; ver su fila. |
+| `chat-message` **alias de entrada** | Cliente → servidor: mismo payload que `chat:send`. | Mismo handler. | Mismo ack y errores. |
+| `chat:message` | Servidor → cliente: payload `Mensaje`. | Todos los sockets de la sala, incluido el emisor. | Sin ack de salida. |
+| `chat-message` **alias de salida** | Servidor → cliente: mismo payload que `chat:message`. | Se emite junto con `chat:message`. | Sin ack de salida. Los clientes no deben procesar ambos nombres como acciones distintas porque recibirían duplicados. |
+| `chat-history` | Cliente → servidor: `{ roomId: string, limit?: number }`. | Solo si el socket está en la sala; `limit` se trunca y limita al rango 1–100, default 50. | Éxito: `{ ok: true, messages: Mensaje[] }`. Error solo por ack: `{ ok: false, code, error }`, con `ROOM_ID_REQUIRED`, `NOT_IN_ROOM`, `ROOM_NOT_FOUND` o `HISTORY_LOAD_FAILED`. No emite evento de error. |
+| `chat:error` | Servidor → cliente: `{ code, message, roomId }`. | Solo el socket que intentó enviar el mensaje. `roomId` se incluye incluso cuando es `""`. | Ack: `{ ok: false, code, message, roomId, error: code }`. Códigos: `ROOM_ID_REQUIRED`, `EMPTY_MESSAGE`, `ROOM_NOT_FOUND`, `NOT_IN_ROOM`, `USER_MUTED`, `MESSAGE_SEND_FAILED`. |
 
-`Peer` = `{ "uid", "nombre", "username", "avatar", "audio", "video" }`.
+Los mensajes de llamada del sistema también se emiten como `chat:message` y `chat-message`, con `autorId: "system"`, `autorNombre: "Sistema"` y `tipo: "system"`.
 
-`media:state` requiere un `roomId` string y al menos uno de `audio`/`video` booleano; los payloads inválidos responden `INVALID_PAYLOAD`. Se limita la frecuencia por socket (`RATE_LIMITED`). No se emite `media:state-changed` si no hubo cambio; el ack devuelve el estado actual.
+## Llamada y estado de medios (`call:*`, `media:*`)
 
-Solo puede presentar un participante a la vez. Repetir `screen:start` para el mismo UID es idempotente; otro UID recibe `SCREEN_BUSY`. `screen:stop` de quien no presenta confirma sin emitir. Los payloads inválidos usan `INVALID_PAYLOAD` y ambos eventos comparten el límite por socket (`RATE_LIMITED`). Al recibir `call:replaced`, el cliente debe enviar `screen:start` de nuevo si sigue compartiendo.
+| Evento | Dirección y payload | Destinatario / efecto | Ack y errores |
+|---|---|---|---|
+| `call:join` | Cliente → servidor: `{ roomId: string, audio?: unknown, video?: unknown }`. | Requiere que el socket ya esté en la sala. `audio` y `video` no se validan: se inicializan en `true` solo si el valor es literalmente `true`; de lo contrario quedan `false`. Reemplaza la conexión anterior del mismo UID. | Éxito: `{ ok: true, roomId, peers: Peer[], presenting: { uid, nombre } \| null }`. `peers` excluye al solicitante e incluye el audio/video actual. Error `call:error`: `NOT_IN_ROOM`. |
+| `call:peer-joined` | Servidor → cliente: `{ roomId, ...Peer }`. | Otros sockets de la sala cuando una conexión entra o reemplaza la entrada de su UID. | Sin ack. |
+| `call:leave` | Cliente → servidor: `{ roomId: string }`. | Retira la conexión activa de la llamada, si corresponde. | `{ ok: true, roomId }`, también si no estaba activa. |
+| `call:peer-left` | Servidor → cliente: `{ roomId, uid }`. | Sockets restantes de la sala cuando se retira la conexión activa de ese UID. | Sin ack. |
+| `call:replaced` | Servidor → cliente: `{ roomId }`. | Solo la conexión anterior cuando el mismo UID se une a la llamada desde otro socket. | Sin ack. La conexión anterior pierde su llamada y presentación; la nueva debe volver a enviar sus medios en `call:join` y ejecutar `screen:start` de nuevo si seguía presentando. |
+| `media:state` | Cliente → servidor: `{ roomId: string, audio?: boolean, video?: boolean }`; se requiere al menos uno de `audio`/`video`, y cada campo presente debe ser booleano. | Límite compartido por socket: 30 eventos en 10 segundos, aplicado antes de validar; luego valida y exige que este socket sea la conexión activa de llamada. Aplica solo los campos enviados. | Éxito: `{ ok: true, roomId, uid, audio, video }`, incluso si el estado no cambió. Errores `call:error`: `RATE_LIMITED`, `INVALID_PAYLOAD`, `NOT_IN_CALL`. |
+| `media:state-changed` | Servidor → cliente: `{ roomId, uid, audio: boolean, video: boolean }`. | Otros sockets de la sala, solo cuando el estado efectivamente cambia. | Sin ack. No se emite para una actualización sin cambios. |
+| `call:error` | Servidor → cliente: `{ code, message, roomId }`. | Solo el socket que solicitó la operación fallida. `roomId` puede ser `""` si no se pudo obtener. | Ack de llamada: `{ ok: false, code, message, roomId }`. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED`, `SCREEN_BUSY`. |
 
-### Flujo que debe seguir el cliente
+Las entradas de llamada, audio/video y presentador viven en memoria del proceso. Un UID tiene una sola conexión activa por sala de llamada; `call:replaced` no conserva el audio/video anterior. El ack de `call:join` es la fuente de estado actual para quien entra tarde. **NO ENCONTRADO:** estado de llamada incluido en `room:joined`.
 
-1. Pedir cámara y micrófono. Si se niegan o no existen, continuar con `audio: false, video: false`; el chat sigue funcionando y aún se puede recibir a los demás (añadir transceptores `recvonly` a la oferta).
-2. Emitir `room:join` y, a continuación, `call:join`.
-3. **Quien entra** crea una `RTCPeerConnection` y envía `webrtc-offer` a cada elemento de `peers`. Los que ya estaban no ofertan: esperan la oferta y responden con `webrtc-answer`.
-4. Ambos lados envían sus candidatos con `webrtc-ice-candidate`. Los que lleguen antes de `setRemoteDescription` deben guardarse y aplicarse después.
-5. Al activar o apagar cámara o micrófono, emitir `media:state`.
-6. Al recibir `call:peer-left`, cerrar la conexión de ese `uid` y quitar su recuadro. Al recibir `call:replaced`, `room:kicked` o `room:deleted`, cerrar todas las conexiones y detener las pistas locales.
-7. Al salir: emitir `call:leave` y `room:leave`, cerrar las conexiones y ejecutar `track.stop()` en cada pista local. El servidor no puede apagar la cámara del navegador.
-8. Tras una reconexión del socket: cerrar las conexiones anteriores y repetir `room:join` y `call:join`.
+## Compartir pantalla (`screen:*`)
 
-Cerrar la pestaña o perder la conexión retira al usuario de la llamada automáticamente (si la red cae sin aviso, puede tardar hasta que venza el ping de Socket.IO). Para expulsar a alguien durante una llamada hay que usar `room:kick`: el `DELETE` REST de miembros no notifica al servidor de tiempo real.
+La pantalla reemplaza una pista en el cliente; el servidor no renegocia ni cierra conexiones WebRTC.
 
-## Callback de confirmación opcional
+| Evento | Dirección y payload | Destinatario / efecto | Ack y errores |
+|---|---|---|---|
+| `screen:start` | Cliente → servidor: `{ roomId: string }`. | Requiere estar en la sala y ser la conexión activa de llamada. Un presentador por sala; repetir para el mismo UID/socket es idempotente. Comparte el rate limit de `media:state`. | Éxito: `{ ok: true, roomId }`; repetición idempotente no emite evento. Errores `call:error`: `RATE_LIMITED`, `INVALID_PAYLOAD`, `NOT_IN_ROOM`, `NOT_IN_CALL`, `SCREEN_BUSY`. |
+| `screen:started` | Servidor → cliente: `{ roomId, uid, nombre }`. | Otros sockets de la sala cuando empieza una presentación nueva. | Sin ack. |
+| `screen:stop` | Cliente → servidor: `{ roomId: string }`. | Requiere estar en la sala y ser la conexión activa de llamada. Comparte el rate limit de `media:state`. | Éxito: `{ ok: true, roomId }`; si ese UID no presenta, no emite evento. Errores `call:error`: `RATE_LIMITED`, `INVALID_PAYLOAD`, `NOT_IN_ROOM`, `NOT_IN_CALL`. |
+| `screen:stopped` | Servidor → cliente: `{ roomId, uid, motivo }`, donde `motivo` es `stopped`, `left`, `disconnected`, `kicked` o `replaced`. | Otros sockets de la sala cuando se detiene o limpia una presentación. | Sin ack. `room:delete` limpia el mapa sin emitir este evento, porque emite `room:deleted`. |
 
-Los manejadores aceptan un callback Socket.IO opcional. Sus respuestas no son eventos adicionales:
+Después de `call:replaced`, el cliente debe enviar otra vez su estado actual en `call:join` y emitir `screen:start` si seguía presentando. El rate limit conserva sus marcas entre acciones de medios y pantalla; se borra al desconectarse el socket.
 
-- Operación exitosa: `{ "ok": true, "roomId": "...", ... }`; `room:join` incluye `participants` y `members` como arreglos de objetos `{ "uid", "nombre", "username", "device" }`, además de `silenciados` como arreglo de UIDs. `chat:send` incluye `id`.
-- Error de sala: `{ "ok": false, "code": "...", "message": "...", "roomId": "..." }`.
-- Error de chat: `{ "ok": false, "code": "...", "message": "...", "roomId": "...", "error": "..." }`.
-- `chat-history` exitosa: `{ "ok": true, "messages": [...] }`. Si falla, devuelve `{ "ok": false, "code": "...", "error": "..." }`.
+## Señalización WebRTC (`webrtc-*`)
 
-Los errores de ingreso incluyen `ROOM_ID_REQUIRED`, `ROOM_NOT_FOUND` o `ROOM_JOIN_FAILED`. Las operaciones de sala pueden responder `ROOM_LEAVE_FAILED` o `ROOM_DELETE_FAILED`; chat puede responder `ROOM_ID_REQUIRED`, `NOT_IN_ROOM`, `EMPTY_MESSAGE`, `ROOM_NOT_FOUND` o `MESSAGE_SEND_FAILED`; `chat-history` puede responder `ROOM_ID_REQUIRED`, `NOT_IN_ROOM`, `ROOM_NOT_FOUND` o `HISTORY_LOAD_FAILED`.
+`webrtc-offer`, `webrtc-answer` y `webrtc-ice-candidate` usan el mismo patrón. Mensajes entrantes: `{ roomId, targetUid, offer }`, `{ roomId, targetUid, answer }` o `{ roomId, targetUid, candidate }`. Los datos de SDP/candidate se reenvían sin validar su estructura. El remitente debe estar en la sala y ser su conexión activa de llamada; el destinatario debe estar en esa llamada.
+
+| Evento | Dirección y payload | Destinatario / efecto | Ack y errores |
+|---|---|---|---|
+| `webrtc-offer` | Cliente → servidor → cliente: salida `{ roomId, fromUid, fromName, offer }`. | Se enruta solo al `socketId` activo del `targetUid` en esa llamada. | Éxito: `{ ok: true, roomId, targetUid }`. `call:error`: `INVALID_SIGNAL`, `NOT_IN_CALL`, `PEER_NOT_AVAILABLE`. |
+| `webrtc-answer` | Cliente → servidor → cliente: salida `{ roomId, fromUid, fromName, answer }`. | Igual que `webrtc-offer`. | Mismo ack y errores. |
+| `webrtc-ice-candidate` | Cliente → servidor → cliente: salida `{ roomId, fromUid, fromName, candidate }`. | Igual que `webrtc-offer`. | Mismo ack y errores. |
+
+`INVALID_SIGNAL` se devuelve si falta `targetUid`, el destino es el mismo UID del remitente o falta el campo de señal correspondiente. Si `roomId` falta/no es string o el remitente no es la conexión activa de esa sala, responde `NOT_IN_CALL`. No se rechazan ofertas por ya existir una conexión: el handler no impide una nueva oferta/respuesta y admite renegociación. `GET /api/webrtc/ice-servers` es un endpoint REST de `backend-api`, no un evento Socket.IO.
+
+## Códigos de error completos
+
+La unión de códigos de aplicación emitidos actualmente, sin duplicados:
+
+`ROOM_ID_REQUIRED`, `ROOM_NOT_FOUND`, `FORBIDDEN`, `ROOM_JOIN_FAILED`, `ROOM_LEAVE_FAILED`, `TARGET_UID_REQUIRED`, `CANNOT_KICK_HOST`, `MEMBER_NOT_FOUND`, `KICK_FAILED`, `INVALID_MUTED_VALUE`, `CANNOT_MUTE_HOST`, `MUTE_FAILED`, `ROOM_DELETE_FAILED`, `EMPTY_MESSAGE`, `NOT_IN_ROOM`, `USER_MUTED`, `MESSAGE_SEND_FAILED`, `HISTORY_LOAD_FAILED`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED`, `SCREEN_BUSY`.
+
+**NO ENCONTRADO:** evento de aplicación genérico llamado `error`; los errores se envían por `room:error`, `chat:error`, `call:error`, por ack de `chat-history` o por `connect_error` durante el handshake.
