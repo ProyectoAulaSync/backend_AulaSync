@@ -9,18 +9,18 @@ Este documento especifica las pruebas de propiedad (control de acceso y aislamie
 
 ---
 
-## 1. Propiedades verificadas
+## 1. Propiedades y resultados esperados
 
 | ID | Propiedad | Evento Socket.IO | Resultado esperado |
 |----|-----------|------------------|-------------------|
-| RT-1 | Solo usuarios con token Firebase válido conectan | handshake (conexión) | 401 / `connect_error` sin token o con token inválido |
-| RT-2 | Un usuario no puede enviar mensajes a una sala donde no es miembro | `chat-message` | `{ ok: false, error: 'No eres miembro de esta sala' }` |
-| RT-3 | Un usuario no puede enviar mensajes vacíos | `chat-message` | `{ ok: false, error: 'El mensaje no puede estar vacío' }` |
+| RT-1 | Solo usuarios con token Firebase válido conectan | handshake (conexión) | `connect_error` sin token o con token inválido |
+| RT-2 | Un usuario no puede enviar mensajes a una sala donde no es miembro | `chat-message` | `chat:error` y ack `{ ok: false, code: 'NOT_IN_ROOM', ... }` |
+| RT-3 | Un usuario no puede enviar mensajes vacíos | `chat-message` | `chat:error` y ack `{ ok: false, code: 'EMPTY_MESSAGE', ... }` |
 | RT-4 | Mensajes solo se emiten a miembros de la misma sala | `chat-message` | Solo receptores en `roomId` reciben el evento |
 | RT-5 | Presencia de entrada solo se anuncia a miembros de la sala | `join-room` → `user-joined` | Solo sockets en `roomId` reciben el evento |
 | RT-6 | Presencia de salida solo se anuncia a miembros de la sala | `leave-room` / `disconnect` → `user-left` | Solo sockets en `roomId` reciben el evento |
 | RT-7 | WebRTC signaling solo llega al usuario destino | `webrtc-offer` / `webrtc-answer` / `webrtc-ice-candidate` | Solo el socket del `targetUid` recibe el evento |
-| RT-8 | Unirse a una sala inexistente | `join-room` | `{ ok: false }` (o error de Firestore) |
+| RT-8 | Unirse a una sala inexistente | `join-room` | `room:error` y ack `{ ok: false, code: 'ROOM_NOT_FOUND', ... }` |
 
 ---
 
@@ -28,20 +28,19 @@ Este documento especifica las pruebas de propiedad (control de acceso y aislamie
 
 ### RT-1 — Autenticación en handshake
 
-**Código:** `src/server.ts:55-68`
+**Código:** Middleware `io.use` en `src/server.ts`.
 ```typescript
 io.use(async (socket, next) => {
   const token = socket.handshake.auth?.token as string | undefined;
   if (!token) {
-    return next(new Error('No se proporcionó token de Firebase'));
+    next(new Error('No se proporcionó token de Firebase'));
+    return;
   }
   try {
-    const user = await verifyToken(token);
-    socket.data.user = user;
-    userBySocket.set(socket.id, user);
+    socket.data.user = await verifyToken(token, socket.handshake.auth?.device);
     next();
   } catch {
-    return next(new Error('Token de Firebase inválido o expirado'));
+    next(new Error('Token de Firebase inválido o expirado'));
   }
 });
 ```
@@ -52,24 +51,24 @@ io.use(async (socket, next) => {
 
 ### RT-2 — Mensaje solo si el usuario es miembro de la sala
 
-**Código:** `src/server.ts:120-124`
+**Código:** `sendMessage` en `src/server.ts`.
 ```typescript
-if (!socketsInRoom(roomId).includes(socket.id)) {
-  ack?.({ ok: false, error: 'No eres miembro de esta sala' });
+if (!memberSnapshot.exists) {
+  emitChatError(socket, 'NOT_IN_ROOM', 'No perteneces a esta sala.', roomId, ack);
   return;
 }
 ```
 
-**Propiedad:** Solo sockets que han hecho `join-room` a esa sala pueden enviar mensajes. Un usuario autenticado pero no miembro de la sala recibe error 400-equivalente.
+**Propiedad:** `sendMessage` comprueba la membresía Firestore y la pertenencia del socket a la sala; si falta cualquiera, emite `chat:error` y devuelve el ack `{ ok: false, code, message, roomId, error: code }`.
 
 ---
 
 ### RT-3 — Mensaje no vacío
 
-**Código:** `src/server.ts:115-118`
+**Código:** `sendMessage` en `src/server.ts`.
 ```typescript
-if (!texto || !texto.trim()) {
-  ack?.({ ok: false, error: 'El mensaje no puede estar vacío' });
+if (!texto) {
+  emitChatError(socket, 'EMPTY_MESSAGE', 'El mensaje no puede estar vacío', roomId, ack);
   return;
 }
 ```
@@ -80,8 +79,9 @@ if (!texto || !texto.trim()) {
 
 ### RT-4 — Mensajes solo a la misma sala
 
-**Código:** `src/server.ts:144`
+**Código:** `sendMessage` en `src/server.ts`.
 ```typescript
+io.to(roomId).emit('chat:message', message);
 io.to(roomId).emit('chat-message', message);
 ```
 
@@ -91,9 +91,10 @@ io.to(roomId).emit('chat-message', message);
 
 ### RT-5 — Presencia de entrada solo a miembros de la sala
 
-**Código:** `src/server.ts:92`
+**Código:** `joinRoom` en `src/server.ts`.
 ```typescript
-io.to(roomId).emit('user-joined', { roomId, uid: user.uid, name: user.name, members });
+socket.to(roomId).emit('room:user-joined', { roomId, uid, nombre, username, avatar, device });
+socket.to(roomId).emit('user-joined', { roomId, uid, name, members });
 ```
 
 **Propiedad:** Cuando un usuario entra a una sala, el anuncio `user-joined` solo llega a los sockets conectados a esa misma sala.
@@ -102,9 +103,10 @@ io.to(roomId).emit('user-joined', { roomId, uid: user.uid, name: user.name, memb
 
 ### RT-6 — Presencia de salida solo a miembros de la sala
 
-**Código:** `src/server.ts:104` y `src/server.ts:191`
+**Código:** `leaveRoom` y el handler de `disconnect` en `src/server.ts`.
 ```typescript
-io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
+io.to(roomId).emit('room:user-left', { roomId, uid, nombre, username, device });
+io.to(roomId).emit('user-left', { roomId, uid, name });
 ```
 
 **Propiedad:** Cuando un usuario sale (`leave-room`) o se desconecta (`disconnect`), el anuncio `user-left` solo llega a los sockets conectados a esa misma sala.
@@ -113,14 +115,9 @@ io.to(roomId).emit('user-left', { roomId, uid: user.uid, name: user.name });
 
 ### RT-7 — WebRTC signaling solo al usuario destino
 
-**Código:** `src/server.ts:166-170`
+**Código:** handlers registrados por `registerCallHandlers` en `src/call.ts`.
 ```typescript
-socket.on('webrtc-offer', (payload) => {
-  const targetSocket = findSocketByUid(payload.targetUid);
-  if (targetSocket) {
-    io.to(targetSocket).emit('webrtc-offer', { fromUid: user.uid, fromName: user.name, offer: payload.offer });
-  }
-});
+io.to(target.socketId).emit(event, { roomId, fromUid: user.uid, fromName: user.nombre, [field]: data[field] });
 ```
 
 **Propiedad:** Las ofertas, respuestas y candidatos ICE de WebRTC se envían solo al socket del `targetUid` especificado, no a toda la sala.
@@ -129,9 +126,9 @@ socket.on('webrtc-offer', (payload) => {
 
 ### RT-8 — Unirse a sala inexistente
 
-**Código:** `src/server.ts:73-98`
+**Código:** `joinRoom` en `src/server.ts`.
 
-**Propiedad:** El evento `join-room` no valida explícitamente que la sala exista en Firestore antes de agregar el socket. Esta es una limitación conocida; la validación de existencia de sala se hace en el backend-api (`GET /api/rooms/:id`) antes de que el frontend intente unirse.
+**Propiedad:** `joinRoom` verifica la existencia de la sala en Firestore antes de agregar el socket. Si no existe, emite `room:error` y devuelve el ack con `ROOM_NOT_FOUND`.
 
 ---
 
@@ -154,64 +151,80 @@ Cada prueba usa **dos navegadores/clientes** con tokens de Firebase distintos:
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-2.1 | Usuario A emite `chat-message` a sala S sin haber hecho `join-room` | `{ ok: false, error: 'No eres miembro de esta sala' }` |
+| RT-2.1 | Usuario A emite `chat-message` a sala S sin ser miembro | `chat:error` y ack con `code: 'NOT_IN_ROOM'` |
 | RT-2.2 | Usuario A hace `join-room` a S, luego emite `chat-message` a S | `{ ok: true, id: <msgId> }` |
-| RT-2.3 | Usuario B (que no hizo join-room a S) emite `chat-message` a S | `{ ok: false, error: 'No eres miembro de esta sala' }` |
+| RT-2.3 | Usuario B (que no hizo join-room a S) emite `chat-message` a S | `chat:error` y ack con `code: 'NOT_IN_ROOM'` |
 
 ### RT-3 — Mensaje no vacío
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-3.1 | Usuario A emite `chat-message` con `texto: ""` | `{ ok: false, error: 'El mensaje no puede estar vacío' }` |
-| RT-3.2 | Usuario A emite `chat-message` con `texto: "   "` | `{ ok: false, error: 'El mensaje no puede estar vacío' }` |
+| RT-3.1 | Usuario A emite `chat-message` con `texto: ""` | `chat:error` y ack con `code: 'EMPTY_MESSAGE'` |
+| RT-3.2 | Usuario A emite `chat-message` con `texto: "   "` | `chat:error` y ack con `code: 'EMPTY_MESSAGE'` |
 | RT-3.3 | Usuario A emite `chat-message` con `texto: "Hola"` | `{ ok: true, id: <msgId> }` |
 
 ### RT-4 — Mensajes solo a la misma sala
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-4.1 | Usuario A y B hacen `join-room` a sala S1. Usuario C hace `join-room` a sala S2. A envía mensaje a S1. | B recibe `chat-message`. C **no** recibe nada. |
-| RT-4.2 | Usuario A y B en sala S1. A envía mensaje a S1. | B recibe el mensaje con `autorId == uidA`. |
+| RT-4.1 | Usuario A y B hacen `join-room` a sala S1. Usuario C hace `join-room` a sala S2. A envía mensaje a S1. | B recibe `chat:message` y su alias `chat-message`. C **no** recibe nada. |
+| RT-4.2 | Usuario A y B en sala S1. A envía mensaje a S1. | B recibe el mensaje con `autorId == uidA`; A también lo recibe. |
 
 ### RT-5 — Presencia de entrada solo a miembros de la sala
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-5.1 | Usuario A hace `join-room` a S1. Luego Usuario B hace `join-room` a S1. | A recibe `user-joined` de B. B recibe `user-joined` de A. |
-| RT-5.2 | Usuario A en S1, Usuario C en S2. C hace `join-room` a S2. | A **no** recibe `user-joined` de C. |
+| RT-5.1 | Usuario A hace `join-room` a S1. Luego Usuario B hace `join-room` a S1. | A recibe `room:user-joined` y `user-joined` de B. B recibe su ack/`room:joined`, no su propio evento de entrada. |
+| RT-5.2 | Usuario A en S1, Usuario C en S2. C hace `join-room` a S2. | A **no** recibe eventos de entrada de C. |
 
 ### RT-6 — Presencia de salida solo a miembros de la sala
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-6.1 | Usuario A y B en sala S1. A hace `leave-room` de S1. | B recibe `user-left` de A. |
-| RT-6.2 | Usuario A y B en sala S1. A se desconecta (cerrar pestaña). | B recibe `user-left` de A. |
-| RT-6.3 | Usuario A en S1, Usuario C en S2. C hace `leave-room` de S2. | A **no** recibe `user-left` de C. |
+| RT-6.1 | Usuario A y B en sala S1. A hace `leave-room` de S1 y era su último socket allí. | B recibe `room:user-left` y `user-left` de A. |
+| RT-6.2 | Usuario A y B en sala S1. A se desconecta (cerrar pestaña) y era su último socket allí. | B recibe `room:user-left` y `user-left` de A. |
+| RT-6.3 | Usuario A en S1, Usuario C en S2. C hace `leave-room` de S2. | A **no** recibe eventos de salida de C. |
 
 ### RT-7 — WebRTC signaling solo al destino
 
 | # | Escenario | Resultado esperado |
 |---|-----------|-------------------|
-| RT-7.1 | Usuario A emite `webrtc-offer` con `targetUid: uidB`. | B recibe `webrtc-offer` con `fromUid: uidA`. |
-| RT-7.2 | Usuario A emite `webrtc-offer` con `targetUid: uidC` (que no está conectado). | No hay receptor (targetSocket es undefined, no se emite nada). |
+| RT-7.1 | A y B están en la sala y en la llamada. A emite una oferta a `uidB`. | B recibe `webrtc-offer` con `fromUid: uidA`; A recibe ack `{ ok: true, roomId, targetUid: uidB }`. |
+| RT-7.2 | A emite una oferta a un UID que no está en la llamada. | A recibe `call:error` y ack con `code: 'PEER_NOT_AVAILABLE'`. |
 
 ---
 
 ## 4. Códigos de error esperados en Socket.IO
 
-| Código | Significado | Contexto |
+| Canal/código | Significado | Contexto |
 |--------|-------------|----------|
-| `connect_error` | Handshake fallido | Sin token o token inválido |
-| `{ ok: false, error: 'No eres miembro de esta sala' }` | No es miembro | Enviar `chat-message` sin `join-room` previo |
-| `{ ok: false, error: 'El mensaje no puede estar vacío' }` | Mensaje vacío | Enviar `chat-message` con texto vacío |
-| `{ ok: false, error: 'Sala no encontrada' }` | Sala inexistente | Enviar `chat-message` a sala que no existe en Firestore |
-| `{ ok: false, error: 'No se pudo enviar el mensaje' }` | Error interno | Excepción inesperada |
+| `connect_error` | Handshake fallido; incluye `message` | Sin token o token inválido |
+| `chat:error` / `NOT_IN_ROOM` | Socket sin membresía o fuera de la sala | `chat-message` sin membresía activa; ack incluye `error: 'NOT_IN_ROOM'` |
+| `chat:error` / `EMPTY_MESSAGE` | Texto vacío tras `trim()` | Enviar `chat-message` vacío |
+| `chat:error` / `ROOM_NOT_FOUND` | Sala inexistente | Enviar `chat-message` a sala inexistente |
+| `chat:error` / `MESSAGE_SEND_FAILED` | No se pudo persistir/procesar el mensaje | Error interno |
+| `room:error` / `ROOM_NOT_FOUND` | Sala inexistente | `join-room` a sala inexistente |
+| `call:error` / `PEER_NOT_AVAILABLE` | Destinatario no está en la llamada | Señalización WebRTC a peer no disponible |
+
+`chat:error` tiene `{ code, message, roomId }`; su ack es `{ ok: false, code, message, roomId, error: code }`. `room:error` y `call:error` usan ack `{ ok: false, code, message, roomId? }` según operación.
 
 ---
 
 ## 5. Cómo ejecutar las pruebas
 
-El proyecto **no tiene configurado un framework de pruebas** (`"test": "echo \"Error: no test specified\""` en backend-realtime). Para ejecutar las pruebas de propiedad se requiere:
+Las pruebas automatizadas usan `node:test` y están en `test/`. Ejecuta desde `backend-realtime`:
+
+```powershell
+npm test
+```
+
+El script compila TypeScript y luego ejecuta `node --test`. Para compilar sin ejecutar las pruebas:
+
+```powershell
+npm run build
+```
+
+Las siguientes pruebas manuales requieren clientes Socket.IO autenticados; no se añade `socket.io-client` como dependencia:
 
 ### Opción A: Pruebas manuales con dos navegadores (recomendado para validación inicial)
 
@@ -226,31 +239,27 @@ Ejemplo de prueba RT-2 en consola del navegador (Usuario B no miembro):
 const socketB = io('http://localhost:3002', { auth: { token: tokenB } });
 socketB.on('connect', () => {
   socketB.emit('chat-message', { roomId: 'sala-A', texto: 'Hola' }, (res) => {
-    console.log('Respuesta:', res); // Esperado: { ok: false, error: 'No eres miembro de esta sala' }
+    console.log('Respuesta:', res); // Esperado: { ok: false, code: 'NOT_IN_ROOM', message, roomId, error: 'NOT_IN_ROOM' }
   });
 });
 ```
 
-### Opción B: Pruebas automatizadas con socket.io-client (futuro)
-
-Configurar Jest o Vitest con `socket.io-client` para probar las propiedades de forma automatizada sin depender de navegadores manuales.
-
 ---
 
-## 5. Análisis de cobertura de propiedad
+## 6. Análisis de cobertura de propiedad
 
 | Propiedad | Estado | Evidencia en código |
 |-----------|--------|---------------------|
 | RT-1 — Solo usuarios autenticados conectan | ✅ Implementada | Middleware `io.use` verifica Firebase ID token |
-| RT-2 — Mensaje solo si es miembro | ✅ Implementada | `socketsInRoom(roomId).includes(socket.id)` |
-| RT-3 — Mensaje no vacío | ✅ Implementada | `!texto \|\| !texto.trim()` |
-| RT-4 — Mensajes solo a la misma sala | ✅ Implementada | `io.to(roomId).emit('chat-message', ...)` |
-| RT-5 — Presencia entrada solo a sala | ✅ Implementada | `io.to(roomId).emit('user-joined', ...)` |
-| RT-6 — Presencia salida solo a sala | ✅ Implementada | `io.to(roomId).emit('user-left', ...)` |
-| RT-7 — WebRTC solo al destino | ✅ Implementada | `findSocketByUid(targetUid)` + `io.to(targetSocket)` |
-| RT-8 — Unirse a sala inexistente | ⚠️ Parcial | `join-room` no valida existencia de sala en Firestore; validación en backend-api |
+| RT-2 — Mensaje solo si es miembro | ✅ Implementada | `sendMessage` verifica membresía y socket en sala |
+| RT-3 — Mensaje no vacío | ✅ Implementada | `getText` recorta y rechaza el texto vacío |
+| RT-4 — Mensajes solo a la misma sala | ✅ Implementada | `io.to(roomId)` emite los dos nombres del evento |
+| RT-5 — Presencia entrada solo a sala | ✅ Implementada | `socket.to(roomId)` emite presencia a otros sockets |
+| RT-6 — Presencia salida solo a sala | ✅ Implementada | La última conexión del UID activa la salida |
+| RT-7 — WebRTC solo al destino | ✅ Implementada | La llamada resuelve y usa el `socketId` activo del destinatario |
+| RT-8 — Unirse a sala inexistente | ✅ Implementada | `joinRoom` valida el documento de sala antes de unir |
 
-**Conclusión:** Las siete propiedades principales de aislamiento y control de acceso están implementadas en el servidor de tiempo real. RT-8 (validación de existencia de sala en `join-room`) es una mejora opcional; la validación actual se hace en el backend-api antes de que el frontend intente unirse.
+**Conclusión:** El comportamiento actual del servidor implementa RT-1 a RT-8. La matriz describe escenarios manuales pendientes de ejecución con clientes autenticados; no representa una prueba de integración ya ejecutada. Los eventos heredados siguen disponibles como aliases; para el contrato y formatos exactos de todos los eventos, consulta `docs/EVENTOS_TIEMPO_REAL.md`.
 
 ---
 
@@ -270,3 +279,16 @@ Ejecutar con dos clientes autenticados en la misma sala Socket.IO y ambos dentro
 10. **Reemplazo:** A inicia compartir y conecta una segunda conexión del mismo UID a la llamada. La anterior recibe `call:replaced`; B recibe parada con `motivo: 'replaced'`. El ack de `call:join` nuevo tiene `presenting: null`; si A sigue compartiendo, debe emitir `screen:start` otra vez.
 11. **Entrada tardía:** mientras A presenta, C entra a la llamada. El ack de `call:join` de C incluye `presenting: { uid: uidA, nombre }`.
 12. **Eliminación de sala:** si la sala se elimina durante una presentación, los clientes reciben `room:deleted`; no se espera `screen:stopped`.
+
+## S5-C08 — Prueba de estabilidad en producción (10 minutos)
+
+Realizar después del despliegue en Render con cuatro usuarios de prueba y, para validar conectividad entre redes, clientes en al menos dos redes distintas. Configurar TURN antes de la prueba si las redes lo requieren. Mantener el servicio realtime en una sola instancia mientras su estado de llamada y presentación se guarde en memoria.
+
+1. Abrir la sala con dos usuarios, iniciar la llamada y comprobar que el audio/video funciona en ambos sentidos.
+2. Iniciar un cronómetro de diez minutos. Durante la sesión, alternar micrófono y cámara varias veces; los demás deben ver cada cambio y no recibir una emisión duplicada cuando el estado no cambia.
+3. Mientras la llamada continúa, hacer que un tercer y luego un cuarto usuario entren tarde. Sus acknowledgements de `call:join` deben mostrar el estado actual de cada peer.
+4. Iniciar pantalla compartida; comprobar que un segundo usuario recibe `SCREEN_BUSY`. Detener la primera presentación y permitir que el segundo usuario inicie la suya.
+5. Reemplazar una conexión de un usuario de prueba. La conexión anterior recibe `call:replaced`; la nueva debe volver a unirse y enviar sus estados actuales en `call:join`, y volver a enviar `screen:start` si sigue presentando.
+6. Durante los diez minutos, revisar `/health` de ambos servicios y que no haya desconexiones inesperadas. Al finalizar, cada cliente debe poder salir y volver a entrar sin quedar presencia ni presentador obsoletos.
+
+**Aprobado:** los cuatro usuarios permanecen en la llamada durante los diez minutos, las señales de medios/pantalla llegan a los participantes correctos, solo existe un presentador a la vez y ambos health checks responden correctamente. `SCREEN_BUSY` es el único error esperado al intentar iniciar una segunda presentación simultánea.

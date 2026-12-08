@@ -1,6 +1,7 @@
 import type { ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
 import { AppError } from '../errors/AppError';
+import { logSafeError } from '../utils/safeLog';
 
 export const errorHandler: ErrorRequestHandler = (err, _req, res, _next): void => {
   if (err instanceof ZodError) {
@@ -32,7 +33,7 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next): void =
     return;
   }
 
-  console.error(err);
+  logSafeError('Error HTTP no controlado', err);
   res.status(500).json({
     error: { code: 'INTERNAL_ERROR', message: 'Ocurrió un error inesperado. Intenta de nuevo' },
   });

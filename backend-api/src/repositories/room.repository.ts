@@ -8,6 +8,7 @@ import {
 } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { AppError } from '../errors/AppError';
+import { logSafeError } from '../utils/safeLog';
 import { profileNotFound } from '../errors/userErrors';
 import type { Room, RoomMember, RoomMemberProfile, Message } from '../types/room';
 
@@ -84,7 +85,7 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } catch (error) {
     if (error instanceof AppError) throw error;
-    console.error('Error de Firestore (rooms):', error);
+    logSafeError('Error de Firestore (rooms)', error);
     throw new AppError('No se pudo completar la operación con la base de datos', 503, { code: 'DB_ERROR' });
   }
 }

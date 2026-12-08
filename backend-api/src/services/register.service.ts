@@ -4,6 +4,7 @@ import { usernameTaken } from '../errors/userErrors';
 import * as userRepo from '../repositories/user.repository';
 import type { RegisterInput } from '../schemas/register.schema';
 import type { UserProfile } from '../types/user';
+import { logSafeError } from '../utils/safeLog';
 
 function mapCreateUserError(error: unknown): unknown {
   const code =
@@ -48,7 +49,7 @@ export async function registerUser(input: RegisterInput): Promise<UserProfile> {
       profileComplete: true,
     });
   } catch (error) {
-    await auth.deleteUser(created.uid).catch((e) => console.error('Rollback de Auth fallido:', e));
+    await auth.deleteUser(created.uid).catch((e) => logSafeError('Rollback de Auth fallido', e));
     throw error;
   }
 }
