@@ -1,13 +1,21 @@
 openapi: 3.0.0
 info:
   title: API AulaSync
-  version: 1.0.0
+  version: 1.1.0
   description: >
     API REST de AulaSync: autenticación, perfiles, salas y mensajes con historial paginado.
     No hay rutas REST de login ni logout: esas operaciones se realizan con el SDK cliente de Firebase
     Authentication. La API recibe y valida Firebase ID tokens en rutas protegidas.
     El chat, la presencia y la señalización de videollamada usan Socket.IO (servicio backend-realtime);
-    sus eventos se documentan en docs/EVENTOS_TIEMPO_REAL.md del repositorio.
+    sus eventos se documentan en [docs/EVENTOS_TIEMPO_REAL.md](../docs/EVENTOS_TIEMPO_REAL.md).
+tags:
+  - name: Tiempo real (Socket.IO)
+    description: >
+      Eventos room:*, chat:*, call:*, media:*, screen:* y webrtc-* del servicio backend-realtime.
+      OpenAPI resume el contrato y sus aliases; no modela Socket.IO como REST.
+    externalDocs:
+      description: Contrato completo de eventos de tiempo real
+      url: https://github.com/ProyectoAulaSync/backend_AulaSync/blob/develop/docs/EVENTOS_TIEMPO_REAL.md
 paths:
   /health:
     get:
@@ -301,6 +309,44 @@ paths:
     patch:
       tags: [Salas]
       summary: Silenciar o habilitar escritura de un miembro (solo anfitrión)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { in: path, name: roomId, required: true, schema: { type: string } }
+        - { in: path, name: uid, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+      responses:
+        '200':
+          description: Estado de silencio actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roomId, targetUid, muted, silenciados]
+                properties:
+                  roomId: { type: string }
+                  targetUid: { type: string }
+                  muted: { type: boolean }
+                  silenciados:
+                    type: array
+                    items: { type: string }
+        '400': { description: Cuerpo inválido o el anfitrión no puede silenciarse (CANNOT_MUTE_HOST) }
+        '401': { description: No autorizado }
+        '403': { description: Solo el anfitrión puede silenciar miembros (FORBIDDEN) }
+        '404': { description: Sala o miembro no encontrado }
+        '503': { description: Error de base de datos }
+  /api/rooms/{roomId}/members/{uid}/silenciar:
+    patch:
+      tags: [Salas]
+      summary: Alias para silenciar o habilitar escritura de un miembro
+      description: Alias HTTP de `PATCH /api/rooms/{roomId}/members/{uid}/mute`; ambos ejecutan la misma operación.
       security: [{ bearerAuth: [] }]
       parameters:
         - { in: path, name: roomId, required: true, schema: { type: string } }

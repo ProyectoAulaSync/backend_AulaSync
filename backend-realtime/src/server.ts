@@ -5,6 +5,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import cors from 'cors';
 import { auth, db } from './config/firebase';
 import { deleteCall, registerCallHandlers, removeFromCall, removeSocketFromAllCalls } from './call';
+import { logSafeError } from './safeLog';
 
 const app = express();
 app.use(cors());
@@ -242,7 +243,7 @@ async function joinRoom(socket: Socket, input: unknown, ack?: Ack): Promise<void
       silenciados,
     });
   } catch (error) {
-    console.error('Error al ingresar a la sala:', error);
+    logSafeError('Error al ingresar a la sala', error);
     emitRoomError(socket, 'ROOM_JOIN_FAILED', 'No se pudo ingresar a la sala', roomId, ack);
   }
 }
@@ -260,7 +261,7 @@ async function leaveRoom(socket: Socket, input: unknown, ack?: Ack): Promise<voi
   }
 
   const user = socket.data.user as AuthUser;
-  removeFromCall(io, roomId, user.uid, socket.id);
+  removeFromCall(io, roomId, user.uid, socket.id, 'left');
   try {
     await socket.leave(roomId);
   } catch {
@@ -346,7 +347,7 @@ async function kickMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
       const targetSocket = io.sockets.sockets.get(targetSocketId);
       if (targetSocket) {
         targetSocket.emit('room:kicked', kickedPayload);
-        removeFromCall(io, roomId, targetUid, targetSocketId);
+        removeFromCall(io, roomId, targetUid, targetSocketId, 'kicked');
         await targetSocket.leave(roomId);
       }
       removeSocketFromRoom(roomId, targetUid, targetSocketId);
@@ -356,7 +357,7 @@ async function kickMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     io.to(roomId).emit('user-left', { roomId, uid: targetUid, name: nombre });
     ack?.({ ok: true, roomId, targetUid });
   } catch (error) {
-    console.error('Error al expulsar participante de la sala:', error);
+    logSafeError('Error al expulsar participante de la sala', error);
     emitRoomError(socket, 'KICK_FAILED', 'No se pudo sacar al participante de la sala', roomId, ack);
   }
 }
@@ -413,7 +414,7 @@ async function muteMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     io.to(roomId).emit('room:member-muted', { roomId, targetUid, muted });
     ack?.({ ok: true, roomId, targetUid, muted });
   } catch (error) {
-    console.error('Error al cambiar el silencio del participante:', error);
+    logSafeError('Error al cambiar el silencio del participante', error);
     emitRoomError(socket, 'MUTE_FAILED', 'No se pudo cambiar el silencio del participante', roomId, ack);
   }
 }
@@ -496,7 +497,7 @@ async function sendMessage(socket: Socket, input: unknown, ack?: Ack): Promise<v
     io.to(roomId).emit('chat-message', message);
     ack?.({ ok: true, id: message.id });
   } catch (error) {
-    console.error('Error al enviar el mensaje:', error);
+    logSafeError('Error al enviar el mensaje', error);
     emitChatError(socket, 'MESSAGE_SEND_FAILED', 'No se pudo enviar el mensaje', roomId, ack);
   }
 }
@@ -540,7 +541,7 @@ async function deleteRoom(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     deleteCall(roomId);
     ack?.({ ok: true, roomId });
   } catch (error) {
-    console.error('Error al eliminar la sala:', error);
+    logSafeError('Error al eliminar la sala', error);
     emitRoomError(socket, 'ROOM_DELETE_FAILED', 'No se pudo eliminar la sala', roomId, ack);
   }
 }
@@ -567,7 +568,7 @@ io.on('connection', (socket: Socket) => {
   // Entradas, salidas y señalización de una misma conexión se procesan en el orden en que llegan.
   let queue: Promise<unknown> = Promise.resolve();
   const enqueue = (task: () => unknown): void => {
-    queue = queue.then(task).catch((error) => console.error('Error al procesar un evento:', error));
+    queue = queue.then(task).catch((error) => logSafeError('Error al procesar un evento', error));
   };
 
   socket.on('room:join', (input: unknown, ack?: Ack) => {
@@ -644,7 +645,7 @@ io.on('connection', (socket: Socket) => {
         .reverse();
       ack?.({ ok: true, messages });
     } catch (error) {
-      console.error('Error al cargar el historial:', error);
+      logSafeError('Error al cargar el historial', error);
       ack?.({ ok: false, code: 'HISTORY_LOAD_FAILED', error: 'No se pudo cargar el historial' });
     }
   });
