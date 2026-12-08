@@ -260,7 +260,7 @@ async function leaveRoom(socket: Socket, input: unknown, ack?: Ack): Promise<voi
   }
 
   const user = socket.data.user as AuthUser;
-  removeFromCall(io, roomId, user.uid, socket.id);
+  removeFromCall(io, roomId, user.uid, socket.id, 'left');
   try {
     await socket.leave(roomId);
   } catch {
@@ -346,7 +346,7 @@ async function kickMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
       const targetSocket = io.sockets.sockets.get(targetSocketId);
       if (targetSocket) {
         targetSocket.emit('room:kicked', kickedPayload);
-        removeFromCall(io, roomId, targetUid, targetSocketId);
+        removeFromCall(io, roomId, targetUid, targetSocketId, 'kicked');
         await targetSocket.leave(roomId);
       }
       removeSocketFromRoom(roomId, targetUid, targetSocketId);
