@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { db } from './config/firebase';
+import { logSafeError } from './safeLog';
 import { applyMediaPatch, initialMediaState, parseMediaStatePayload, snapshotMediaPeers, type MediaState } from './callState';
 import { clearSocketRateLimit, consumeSocketRateLimit } from './rateLimit';
 import {
@@ -101,7 +102,7 @@ async function persistAndEmitSystemMessage(io: Server, roomId: string, texto: st
     io.to(roomId).emit('chat:message', message);
     io.to(roomId).emit('chat-message', message);
   } catch (error) {
-    console.error('Error al emitir mensaje de sistema en la llamada:', error);
+    logSafeError('Error al emitir mensaje de sistema en la llamada', error);
   }
 }
 

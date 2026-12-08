@@ -4,6 +4,7 @@ import { db } from '../config/firebase';
 import { AppError } from '../errors/AppError';
 import { profileNotFound, usernameTaken } from '../errors/userErrors';
 import type { UserProfile } from '../types/user';
+import { logSafeError } from '../utils/safeLog';
 
 const USERS = 'users'; // users/{uid}
 const USERNAMES = 'usernames'; // usernames/{usernameEnMinusculas} -> { uid }  (garantiza unicidad)
@@ -36,7 +37,7 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } catch (e) {
     if (e instanceof AppError) throw e;
-    console.error('Error de Firestore:', e);
+    logSafeError('Error de Firestore (users)', e);
     throw new AppError('No se pudo completar la operación con la base de datos', 503, {
       code: 'DB_ERROR',
     });
@@ -248,7 +249,7 @@ export async function deleteProfile(uid: string): Promise<void> {
         return;
       }
 
-      console.error('Error al borrar usuario de Firebase Auth:', error);
+      logSafeError('Error al borrar usuario de Firebase Auth', error);
       throw new AppError('No se pudo eliminar la cuenta de Firebase Authentication', 500, {
         code: 'AUTH_DELETE_FAILED',
       });
