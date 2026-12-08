@@ -150,7 +150,7 @@ El video y el audio viajan directamente entre navegadores; el servidor solo inte
 
 | Evento | Dirección | Payload | Quién lo recibe / respuesta |
 |---|---|---|---|
-| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | Callback: `{ "ok": true, "roomId", "peers": [Peer] }` |
+| `call:join` | Cliente → Servidor | `{ "roomId", "audio": true, "video": true }` | El cliente debe enviar el estado actual de sus medios; el reemplazo de conexión no conserva el estado anterior. Callback: `{ "ok": true, "roomId", "peers": [Peer] }` |
 | `call:peer-joined` | Servidor → Cliente | `{ "roomId", ...Peer }` | Los demás sockets de la sala |
 | `call:leave` | Cliente → Servidor | `{ "roomId" }` | Callback: `{ "ok": true, "roomId" }` |
 | `call:peer-left` | Servidor → Cliente | `{ "roomId", "uid" }` | Los sockets restantes de la sala |
@@ -160,9 +160,11 @@ El video y el audio viajan directamente entre navegadores; el servidor solo inte
 | `webrtc-offer` | Cliente → Servidor → Cliente | Envía `{ "roomId", "targetUid", "offer" }`; llega `{ "roomId", "fromUid", "fromName", "offer" }` | Solo la conexión del destino que está en la llamada |
 | `webrtc-answer` | Igual | Igual, con `answer` | Igual |
 | `webrtc-ice-candidate` | Igual | Igual, con `candidate` | Igual |
-| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE` |
+| `call:error` | Servidor → Cliente | `{ "code", "message", "roomId" }` | El solicitante. Códigos: `NOT_IN_ROOM`, `NOT_IN_CALL`, `INVALID_SIGNAL`, `PEER_NOT_AVAILABLE`, `INVALID_PAYLOAD`, `RATE_LIMITED` |
 
 `Peer` = `{ "uid", "nombre", "username", "avatar", "audio", "video" }`.
+
+`media:state` requiere un `roomId` string y al menos uno de `audio`/`video` booleano; los payloads inválidos responden `INVALID_PAYLOAD`. Se limita la frecuencia por socket (`RATE_LIMITED`). No se emite `media:state-changed` si no hubo cambio; el ack devuelve el estado actual.
 
 ### Flujo que debe seguir el cliente
 
