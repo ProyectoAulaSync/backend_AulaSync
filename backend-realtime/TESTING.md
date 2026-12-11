@@ -292,3 +292,17 @@ Realizar después del despliegue en Render con cuatro usuarios de prueba y, para
 6. Durante los diez minutos, revisar `/health` de ambos servicios y que no haya desconexiones inesperadas. Al finalizar, cada cliente debe poder salir y volver a entrar sin quedar presencia ni presentador obsoletos.
 
 **Aprobado:** los cuatro usuarios permanecen en la llamada durante los diez minutos, las señales de medios/pantalla llegan a los participantes correctos, solo existe un presentador a la vez y ambos health checks responden correctamente. `SCREEN_BUSY` es el único error esperado al intentar iniciar una segunda presentación simultánea.
+
+## US-15 — Escenarios manuales de moderación de medios
+
+Preparar una sala con un anfitrión y dos participantes autenticados; todos deben estar en la sala Socket.IO y en la llamada. Escuchar `media:state-changed`, `media:forced-off` y `call:error` en los clientes correspondientes.
+
+1. **Apagar micrófono:** el anfitrión emite `media:force-off` `{ roomId, targetUid, medios: 'audio' }`. Recibe ack `{ ok: true, roomId, targetUid, audio: false, video }`; la sala recibe `media:state-changed` con el UID objetivo y `audio: false`; solo el socket activo objetivo recibe `media:forced-off` `{ roomId, byUid, medios: 'audio' }` y detiene su pista de micrófono.
+2. **Apagar cámara:** repetir con `medios: 'video'`; se actualiza `video: false`, y el cliente objetivo detiene la pista de cámara.
+3. **Apagar ambos:** repetir con `medios: 'ambos'`; `audio` y `video` quedan falsos y el cliente objetivo detiene micrófono y cámara.
+4. **No anfitrión:** un participante llama `media:force-off` con datos válidos. Solo su socket recibe `call:error` y ack `{ ok: false, code: 'FORBIDDEN', message, roomId }`; no cambia el peer ni se emite evento de estado.
+5. **Objetivo fuera de llamada:** el anfitrión intenta moderar a un UID que ya no está en la llamada. Recibe `PEER_NOT_AVAILABLE` por `call:error` y ack; no se emite evento de estado.
+6. **Idempotencia:** apagar nuevamente un medio que ya está en falso devuelve ack exitoso con el estado actual. No se emiten `media:state-changed` ni `media:forced-off` adicionales.
+7. **Entrada tardía:** después del apagado, un nuevo participante ejecuta `call:join`; el `Peer` del objetivo en `peers` refleja el medio apagado.
+8. **Rate limit:** emitir más de 30 operaciones de llamada/pantalla/medios dentro de 10 segundos desde el anfitrión, incluyendo `media:force-off`. La operación sobre el límite obtiene `RATE_LIMITED` antes de validarse el payload.
+9. **Presentación activa:** si el objetivo presenta y se fuerza `video`, la llamada conserva la presentación: no se emite `screen:stopped`. Verificar que el cliente detiene la cámara sin detener la pista de pantalla.
