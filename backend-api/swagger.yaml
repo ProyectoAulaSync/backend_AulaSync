@@ -1,12 +1,12 @@
 openapi: 3.0.0
 info:
   title: API AulaSync
-  version: 1.1.0
+  version: 1.1.1
   description: >
     API REST de AulaSync: autenticación, perfiles, salas y mensajes con historial paginado.
     No hay rutas REST de login ni logout: esas operaciones se realizan con el SDK cliente de Firebase
     Authentication. La API recibe y valida Firebase ID tokens en rutas protegidas.
-    El chat, la presencia y la señalización de videollamada usan Socket.IO (servicio backend-realtime);
+    El chat, la presencia, la moderación de medios y la señalización de videollamada usan Socket.IO (servicio backend-realtime);
     sus eventos se documentan en [docs/EVENTOS_TIEMPO_REAL.md](../docs/EVENTOS_TIEMPO_REAL.md).
 tags:
   - name: Tiempo real (Socket.IO)
