@@ -3,6 +3,11 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { db } from './config/firebase';
 import { logSafeError } from './safeLog';
 import { applyMediaPatch, initialMediaState, parseMediaStatePayload, snapshotMediaPeers, type MediaState } from './callState';
+import {
+  decideForceOffAuthorization,
+  forceOffPatch,
+  parseForceOffPayload,
+} from './mediaModeration';
 import { clearSocketRateLimit, consumeSocketRateLimit } from './rateLimit';
 import {
   clearPresentation,
@@ -341,6 +346,113 @@ export function registerCallHandlers(
       const state = { roomId, uid: user.uid, audio: entry.audio, video: entry.video };
       if (update.changed) socket.to(roomId).emit('media:state-changed', state);
       succeed(ack, state);
+    });
+  });
+
+  socket.on('media:force-off', (input: unknown, ack?: unknown) => {
+    enqueue(async () => {
+      const rateLimit = consumeSocketRateLimit(socket.id, now());
+      const errorRoomId = text(asObject(input).roomId);
+      if (!rateLimit.allowed) {
+        fail(socket, 'RATE_LIMITED', 'Demasiadas acciones de llamada', errorRoomId, ack);
+        return;
+      }
+
+      const parsed = parseForceOffPayload(input);
+      if (!parsed.ok) {
+        fail(
+          socket,
+          'INVALID_PAYLOAD',
+          'El payload debe incluir roomId, targetUid y medios válidos',
+          parsed.roomId,
+          ack,
+        );
+        return;
+      }
+
+      const { roomId, targetUid, medios } = parsed.payload;
+      if (!socket.rooms.has(roomId)) {
+        fail(socket, 'NOT_IN_ROOM', 'Debes ingresar a la sala antes de moderar medios', roomId, ack);
+        return;
+      }
+
+      const requester = calls.get(roomId)?.get(user.uid);
+      if (!requester || requester.socketId !== socket.id) {
+        fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+        return;
+      }
+
+      let roomSnapshot;
+      try {
+        roomSnapshot = await db.collection('rooms').doc(roomId).get();
+      } catch (error) {
+        logSafeError('Error al verificar anfitrión para moderación de medios', error);
+        fail(socket, 'ROOM_LOOKUP_FAILED', 'No se pudo verificar el anfitrión de la sala', roomId, ack);
+        return;
+      }
+
+      if (!roomSnapshot.exists) {
+        fail(socket, 'ROOM_NOT_FOUND', 'Sala no encontrada', roomId, ack);
+        return;
+      }
+
+      const call = calls.get(roomId);
+      const activeRequester = call?.get(user.uid);
+      if (!activeRequester || activeRequester.socketId !== socket.id) {
+        fail(socket, 'NOT_IN_CALL', 'No estás en la llamada de esta sala', roomId, ack);
+        return;
+      }
+
+      const target = call?.get(targetUid);
+      const authorizationError = decideForceOffAuthorization({
+        requesterUid: user.uid,
+        hostUid: roomSnapshot.get('anfitriónId'),
+        targetUid,
+        requesterInRoom: true,
+        requesterIsActiveCallConnection: true,
+        targetIsInCall: target !== undefined,
+      });
+      if (authorizationError) {
+        const messages = {
+          FORBIDDEN: 'Solo el anfitrión puede apagar los medios de otro participante',
+          INVALID_PAYLOAD: 'El anfitrión no puede apagar sus propios medios con esta operación',
+          PEER_NOT_AVAILABLE: 'El participante ya no está en la llamada',
+          NOT_IN_ROOM: 'Debes ingresar a la sala antes de moderar medios',
+          NOT_IN_CALL: 'No estás en la llamada de esta sala',
+        } satisfies Record<string, string>;
+        fail(socket, authorizationError, messages[authorizationError], roomId, ack);
+        return;
+      }
+
+      if (!target) {
+        fail(socket, 'PEER_NOT_AVAILABLE', 'El participante ya no está en la llamada', roomId, ack);
+        return;
+      }
+
+      const update = applyMediaPatch(target, forceOffPatch(medios));
+      target.audio = update.state.audio;
+      target.video = update.state.video;
+
+      if (update.changed) {
+        io.to(roomId).emit('media:state-changed', {
+          roomId,
+          uid: targetUid,
+          audio: target.audio,
+          video: target.video,
+        });
+        io.to(target.socketId).emit('media:forced-off', {
+          roomId,
+          byUid: user.uid,
+          medios,
+        });
+      }
+
+      succeed(ack, {
+        roomId,
+        targetUid,
+        audio: target.audio,
+        video: target.video,
+      });
     });
   });
 

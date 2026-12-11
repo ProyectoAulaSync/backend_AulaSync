@@ -5,6 +5,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import cors from 'cors';
 import { auth, db } from './config/firebase';
 import { deleteCall, registerCallHandlers, removeFromCall, removeSocketFromAllCalls } from './call';
+import { isRoomHost } from './mediaModeration';
 import { logSafeError } from './safeLog';
 
 const app = express();
@@ -303,7 +304,7 @@ async function kickMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     }
 
     const user = socket.data.user as AuthUser;
-    if (roomSnapshot.get('anfitriónId') !== user.uid) {
+    if (!isRoomHost(roomSnapshot.get('anfitriónId'), user.uid)) {
       emitRoomError(socket, 'FORBIDDEN', 'Solo el anfitrión puede sacar participantes', roomId, ack);
       return;
     }
@@ -388,7 +389,7 @@ async function muteMember(socket: Socket, input: unknown, ack?: Ack): Promise<vo
     }
 
     const user = socket.data.user as AuthUser;
-    if (roomSnapshot.get('anfitriónId') !== user.uid) {
+    if (!isRoomHost(roomSnapshot.get('anfitriónId'), user.uid)) {
       emitRoomError(socket, 'FORBIDDEN', 'Solo el anfitrión puede silenciar participantes', roomId, ack);
       return;
     }
